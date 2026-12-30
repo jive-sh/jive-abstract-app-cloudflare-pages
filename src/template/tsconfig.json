@@ -1,0 +1,6 @@
+{
+  "extends": "jive-abstract-app-cloudflare-pages/tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM", "DOM.Iterable"]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "$schema": "./package.schema.json",
+  "name": "example-app-cloudflare-pages",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "jive:cicd:build:plan": "jive-app-cloudflare-pages cicd build-plan",
+    "jive:cicd:build": "jive-app-cloudflare-pages cicd build",
+    "jive:cicd:audit": "jive-app-cloudflare-pages cicd audit",
+    "jive:cicd:deploy:plan": "jive-app-cloudflare-pages cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-app-cloudflare-pages cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-app-cloudflare-pages cicd deploy",
+    "build": "bun build ./src/index.html --outdir dist",
+    "dev": "jive-app-cloudflare-pages dev"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.14",
+    "jive-abstract-app-cloudflare-pages": "^0.1.0"
+  },
+  "jive": {
+    "app-cloudflare-pages": {
+      "buildScript": "build",
+      "outputDir": "dist",
+      "domain": null,
+      "previews": true
+    }
+  }
+}

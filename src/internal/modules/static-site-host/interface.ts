@@ -1,0 +1,56 @@
+import type { Option } from "effect";
+import type { EffectGen } from "effective-modules";
+
+/** A site of a Jive organization's static site host: `owner/name`, the repository it is published from. */
+export interface SiteAddress {
+  readonly organization: string;
+  readonly site: string;
+}
+
+/** A file of a site: its path from the site's root, and the git blob SHA-1 of its bytes. */
+export interface SiteBlob {
+  readonly path: string;
+  readonly sha: string;
+}
+
+/** Result of deploying an isolated pull-request preview revision. */
+export interface SitePreview {
+  readonly revision: string;
+  readonly url: string;
+}
+
+/** How far the host is with a published or preview revision. */
+export type SitePublication = { readonly status: "building" } | { readonly status: "served" } | { readonly status: "failed"; readonly reason: string };
+
+/**
+ * The organization's `static-site-host.site` resource, through its connector (`jive-resource-provider-static-site-host`).
+ * A site the host has no record of fails, naming the organization deploy that sets it up.
+ */
+export interface IStaticSiteHost {
+  /** The revision the site serves in production now and its files; none before the first publish. Requires `publish`. */
+  publishedFiles(site: SiteAddress): EffectGen<{ readonly maybeHead: Option.Option<string>; readonly files: ReadonlyArray<SiteBlob> }, string>;
+  /** Gives the host these files' contents ahead of `publish`, failing unless it answers each file's own blob. Requires `publish`. */
+  stageFiles(site: SiteAddress, files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>): EffectGen<void, string>;
+  /**
+   * Makes the production site serve exactly `files`, only while it still serves `maybeExpectedHead` (none: nothing yet),
+   * and answers the revision that serves them. Requires `publish`.
+   */
+  publish(
+    site: SiteAddress,
+    input: { readonly files: ReadonlyArray<SiteBlob>; readonly message: string; readonly maybeExpectedHead: Option.Option<string> },
+  ): EffectGen<string, string>;
+  /** Whether the host serves production `revision` yet. Requires `publish`. */
+  publication(site: SiteAddress, revision: string): EffectGen<SitePublication, string>;
+  /** Gives the host these files' contents ahead of `publishPreview`, failing unless it answers each file's own blob. Requires `preview`. */
+  stagePreviewFiles(site: SiteAddress, files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>): EffectGen<void, string>;
+  /**
+   * Publishes `files` as an isolated preview deployment for `branch` (never touching production), answering the
+   * preview's revision and isolated preview origin URL (e.g. `https://<preview>.<project>.pages.dev/`). Requires `preview`.
+   */
+  publishPreview(
+    site: SiteAddress,
+    input: { readonly branch: string; readonly files: ReadonlyArray<SiteBlob>; readonly message: string },
+  ): EffectGen<SitePreview, string>;
+  /** Whether the host serves preview `revision` yet. Requires `preview`. */
+  previewPublication(site: SiteAddress, revision: string): EffectGen<SitePublication, string>;
+}

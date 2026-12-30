@@ -1,0 +1,137 @@
+import { describe, expect, test } from "bun:test";
+import { Effect, Layer, Option, pipe } from "effect";
+import { effunct, type EffectGen } from "effective-modules";
+import { gitBlobSha } from "../../common/git-blob";
+import { AppCloudflarePagesModules, appCloudflarePagesModules } from "../index";
+import { JiveCliImpl } from "../jive-cli/impl";
+import type { OrganizationAction } from "../jive-cli/interface";
+import { SITE_RESOURCE, StaticSiteHostImpl } from "./impl";
+import type { IStaticSiteHost } from "./interface";
+
+/** StaticSiteHostImpl against a recording of Jive's command line: production and isolated preview operations. */
+
+const site = { organization: "jive-sh", site: "jive-sh/docs" };
+const index = new TextEncoder().encode("<h1>docs</h1>");
+const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+
+function host<A>(answers: ReadonlyArray<unknown>, use: (host: IStaticSiteHost) => EffectGen<A, string>) {
+  const asked: Array<OrganizationAction> = [];
+  let remaining = answers;
+  const layer = pipe(
+    StaticSiteHostImpl.Layer,
+    Layer.provide(
+      JiveCliImpl.mockLayer({
+        *on(action: OrganizationAction): EffectGen<unknown, string> {
+          asked.push(action);
+          const [answer, ...rest] = remaining;
+          remaining = rest;
+          return answer;
+        },
+      }),
+    ),
+  );
+  return pipe(
+    Effect.result(
+      effunct(function* (): EffectGen<A, string, AppCloudflarePagesModules.StaticSiteHost> {
+        return yield* use(yield* appCloudflarePagesModules.StaticSiteHost);
+      })(),
+    ),
+    Effect.provide(layer),
+    Effect.map((result) => ({ result, asked })),
+    Effect.runPromise,
+  );
+}
+
+const on = (action: string, input: object): OrganizationAction => ({
+  organization: "jive-sh",
+  resource: SITE_RESOURCE,
+  action,
+  input: { id: "jive-sh/docs", ...input },
+});
+const MISSING = expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("jive-sh's static site host has no site jive-sh/docs") });
+
+describe("production operations", () => {
+  test("publishedFiles reads headSha and files, decoding null headSha as Option.none()", async () => {
+    const files = [{ path: "index.html", sha: gitBlobSha(index) }];
+    const { result, asked } = await host([{ status: "found", headSha: "c".repeat(40), files }], (sites) => sites.publishedFiles(site));
+    expect(result).toEqual(expect.objectContaining({ _tag: "Success", success: { maybeHead: Option.some("c".repeat(40)), files } }));
+    expect(asked).toEqual([on("publishedFiles", {})]);
+
+    const first = await host([{ status: "found", headSha: JSON.parse("null"), files: [] }], (sites) => sites.publishedFiles(site));
+    expect(first.result).toEqual(expect.objectContaining({ _tag: "Success", success: { maybeHead: Option.none(), files: [] } }));
+  });
+
+  test("stageFiles sends base64 bytes and verifies returned blobs", async () => {
+    const files = [
+      { path: "index.html", bytes: index },
+      { path: "logo.png", bytes: png },
+    ];
+    const blobs = files.map(({ path, bytes }) => ({ path, sha: gitBlobSha(bytes) }));
+    const { result, asked } = await host([{ status: "staged", files: blobs }], (sites) => sites.stageFiles(site, files));
+    expect(result._tag).toBe("Success");
+    expect(asked).toEqual([
+      on("stageFiles", {
+        files: [
+          { path: "index.html", contentBase64: Buffer.from(index).toString("base64") },
+          { path: "logo.png", contentBase64: Buffer.from(png).toString("base64") },
+        ],
+      }),
+    ]);
+
+    const bad = await host([{ status: "staged", files: [...blobs].reverse() }], (sites) => sites.stageFiles(site, files));
+    expect(bad.result).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("answered other blobs") }));
+  });
+
+  test("publish sends files, message, and expectedHeadSha", async () => {
+    const files = [{ path: "index.html", sha: gitBlobSha(index) }];
+    const { result, asked } = await host([{ status: "published", revision: "d".repeat(40) }], (sites) =>
+      sites.publish(site, { files, message: "Deploy", maybeExpectedHead: Option.some("c".repeat(40)) }),
+    );
+    expect(result).toEqual(expect.objectContaining({ _tag: "Success", success: "d".repeat(40) }));
+    expect(asked).toEqual([on("publish", { files, message: "Deploy", expectedHeadSha: "c".repeat(40) })]);
+  });
+
+  test("publication reads building, served, failed, and missing", async () => {
+    for (const answer of [{ status: "building" }, { status: "served" }, { status: "failed", reason: "Pages build failed." }]) {
+      const { result, asked } = await host([answer], (sites) => sites.publication(site, "rev-1"));
+      expect(result).toEqual(expect.objectContaining({ _tag: "Success", success: answer }));
+      expect(asked).toEqual([on("publication", { revision: "rev-1" })]);
+    }
+    expect((await host([{ status: "missing" }], (sites) => sites.publication(site, "rev-1"))).result).toEqual(MISSING);
+  });
+});
+
+describe("isolated preview operations", () => {
+  test("stagePreviewFiles sends base64 bytes via stagePreviewFiles and verifies blobs", async () => {
+    const files = [{ path: "index.html", bytes: index }];
+    const blobs = [{ path: "index.html", sha: gitBlobSha(index) }];
+    const { result, asked } = await host([{ status: "staged", files: blobs }], (sites) => sites.stagePreviewFiles(site, files));
+    expect(result._tag).toBe("Success");
+    expect(asked).toEqual([
+      on("stagePreviewFiles", {
+        files: [{ path: "index.html", contentBase64: Buffer.from(index).toString("base64") }],
+      }),
+    ]);
+    expect((await host([{ status: "missing" }], (sites) => sites.stagePreviewFiles(site, files))).result).toEqual(MISSING);
+  });
+
+  test("publishPreview sends branch, files, and message and returns revision and isolated preview URL", async () => {
+    const files = [{ path: "index.html", sha: gitBlobSha(index) }];
+    const { result, asked } = await host([{ status: "published", revision: "prev-123", url: "https://pr-42.jive-sh-docs.pages.dev/" }], (sites) =>
+      sites.publishPreview(site, { branch: "pr-42", files, message: "Preview jive-sh/docs@abc (pr-42)" }),
+    );
+    expect(result).toEqual(expect.objectContaining({ _tag: "Success", success: { revision: "prev-123", url: "https://pr-42.jive-sh-docs.pages.dev/" } }));
+    expect(asked).toEqual([on("publishPreview", { branch: "pr-42", files, message: "Preview jive-sh/docs@abc (pr-42)" })]);
+    const missing = await host([{ status: "missing" }], (sites) => sites.publishPreview(site, { branch: "pr-42", files, message: "Preview" }));
+    expect(missing.result).toEqual(MISSING);
+  });
+
+  test("previewPublication reads building, served, failed, and missing", async () => {
+    for (const answer of [{ status: "building" }, { status: "served" }, { status: "failed", reason: "Preview failed." }]) {
+      const { result, asked } = await host([answer], (sites) => sites.previewPublication(site, "prev-123"));
+      expect(result).toEqual(expect.objectContaining({ _tag: "Success", success: answer }));
+      expect(asked).toEqual([on("previewPublication", { revision: "prev-123" })]);
+    }
+    expect((await host([{ status: "missing" }], (sites) => sites.previewPublication(site, "prev-123"))).result).toEqual(MISSING);
+  });
+});
