@@ -37,7 +37,7 @@ Its CLI is `jive-app-cloudflare-pages`. New sites can be created via `jive creat
   },
   "devDependencies": {
     "@types/bun": "^1.3.14",
-    "jive-abstract-app-cloudflare-pages": "^0.1.0",
+    "jive-abstract-app-cloudflare-pages": "^0.2.0",
   },
   "jive": {
     "app-cloudflare-pages": {
