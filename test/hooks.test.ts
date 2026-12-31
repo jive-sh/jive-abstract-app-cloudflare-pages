@@ -228,14 +228,16 @@ describe("hooks", () => {
       expect(actions()).toEqual(["org jive-sh on static-site-host.site stagePreviewFiles"]);
     });
 
-    test("Production deploy with custom domain reconciles Pages domain and DNS CNAME; Preview skips both; refusals fail non-zero", async () => {
+    test("Production deploy with custom domain reconciles Pages domain and DNS recordSet; Preview skips both; refusals/conflicts fail", async () => {
       const fixturePkgPath = join(fixture, "package.json");
       const originalPkg = readFileSync(fixturePkgPath, "utf8");
       const parsed: Record<string, unknown> = JSON.parse(originalPkg);
-      writeFileSync(
-        fixturePkgPath,
-        `${JSON.stringify({ ...parsed, jive: { "app-cloudflare-pages": { domain: "docs.jive.sh", previews: true } } }, JSON.parse("null"), 2)}\n`,
-      );
+      const setFixtureDomain = (domain: string) =>
+        writeFileSync(
+          fixturePkgPath,
+          `${JSON.stringify({ ...parsed, jive: { "app-cloudflare-pages": { domain, previews: true } } }, JSON.parse("null"), 2)}\n`,
+        );
+      setFixtureDomain("docs.jive.sh");
       try {
         // Preview deploy must NEVER touch static-site-host.site get/update or domain-host.
         const preview = await deploy("Preview", prContext);
@@ -243,19 +245,19 @@ describe("hooks", () => {
         const site = "org jive-sh on static-site-host.site";
         expect(actions()).toEqual([`${site} stagePreviewFiles`, `${site} publishPreview`, `${site} previewPublication`]);
 
-        // Production deploy with least-privilege zone grant on jive.sh (docs.jive.sh refused) migrates CNAME from GitHub Pages -> Cloudflare Pages.
-        const initialRecord = {
-          id: "jive.sh/rec-docs",
+        // Production deploy with least-privilege zone + recordSet grants migrates CNAME from GitHub Pages -> Cloudflare Pages.
+        const initialRecordSet = {
+          id: "jive.sh/docs/cname",
           zone: "jive.sh",
-          name: "docs.jive.sh",
+          name: "docs",
           type: "CNAME",
-          value: "jive-sh.github.io",
+          values: ["jive-sh.github.io"],
           ttlSeconds: Option.none(),
         };
         fake.write({
           ...emptySite,
           zones: [{ id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com"] }],
-          records: [initialRecord],
+          recordSets: [initialRecordSet],
           refusals: { "domain-host.zone:get:docs.jive.sh": 'Error: repository:1444982662 has no grant of "read" on the zone "docs.jive.sh"' },
         });
         const firstProd = await deploy("Production", mainContext);
@@ -269,15 +271,15 @@ describe("hooks", () => {
           `${site} update`,
           "org jive-sh on domain-host.zone get",
           "org jive-sh on domain-host.zone get",
-          "org jive-sh on domain-host.record list",
-          "org jive-sh on domain-host.record update",
+          "org jive-sh on domain-host.recordSet get",
+          "org jive-sh on domain-host.recordSet update",
         ]);
         expect(fake.read().domain).toEqual(Option.some("docs.jive.sh"));
-        expect(fake.read().records).toEqual([
-          { id: "jive.sh/rec-docs", zone: "jive.sh", name: "docs.jive.sh", type: "CNAME", value: "jive-sh-docs.pages.dev", ttlSeconds: Option.none() },
+        expect(fake.read().recordSets).toEqual([
+          { id: "jive.sh/docs/cname", zone: "jive.sh", name: "docs", type: "CNAME", values: ["jive-sh-docs.pages.dev"], ttlSeconds: Option.none() },
         ]);
 
-        // Second Production deploy is idempotent: skips both static-site-host.site update and domain-host.record update.
+        // Second Production deploy is idempotent: skips both static-site-host.site update and domain-host.recordSet writes.
         fake.write({ ...fake.read(), calls: [] });
         const secondProd = await deploy("Production", mainContext);
         expect({ exitCode: secondProd.exitCode, stderr: secondProd.exitCode === 0 ? "" : secondProd.stderr }).toEqual({ exitCode: 0, stderr: "" });
@@ -288,8 +290,57 @@ describe("hooks", () => {
           `${site} get`,
           "org jive-sh on domain-host.zone get",
           "org jive-sh on domain-host.zone get",
-          "org jive-sh on domain-host.record list",
+          "org jive-sh on domain-host.recordSet get",
         ]);
+
+        // Production deploy creates missing subdomain CNAME when absent.
+        fake.write({
+          ...emptySite,
+          domain: Option.some("docs.jive.sh"),
+          zones: [{ id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com"] }],
+          recordSets: [],
+        });
+        const createdDocs = await deploy("Production", mainContext);
+        expect({ exitCode: createdDocs.exitCode, stderr: createdDocs.exitCode === 0 ? "" : createdDocs.stderr }).toEqual({ exitCode: 0, stderr: "" });
+        expect(actions()).toEqual([
+          `${site} publishedFiles`,
+          `${site} stageFiles`,
+          `${site} publish`,
+          `${site} publication`,
+          `${site} get`,
+          "org jive-sh on domain-host.zone get",
+          "org jive-sh on domain-host.zone get",
+          "org jive-sh on domain-host.recordSet get",
+          "org jive-sh on domain-host.recordSet create",
+        ]);
+        expect(fake.read().recordSets).toEqual([
+          { id: "jive.sh/docs/cname", zone: "jive.sh", name: "docs", type: "CNAME", values: ["jive-sh-docs.pages.dev"], ttlSeconds: Option.none() },
+        ]);
+
+        // Apex custom domain creates recordSet "jive.sh/@/cname" with relative name "@".
+        setFixtureDomain("jive.sh");
+        fake.write({
+          ...emptySite,
+          domain: Option.some("jive.sh"),
+          zones: [{ id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com"] }],
+          recordSets: [],
+        });
+        const createdApex = await deploy("Production", mainContext);
+        expect({ exitCode: createdApex.exitCode, stderr: createdApex.exitCode === 0 ? "" : createdApex.stderr }).toEqual({ exitCode: 0, stderr: "" });
+        expect(actions()).toEqual([
+          `${site} publishedFiles`,
+          `${site} stageFiles`,
+          `${site} publish`,
+          `${site} publication`,
+          `${site} get`,
+          "org jive-sh on domain-host.zone get",
+          "org jive-sh on domain-host.recordSet get",
+          "org jive-sh on domain-host.recordSet create",
+        ]);
+        expect(fake.read().recordSets).toEqual([
+          { id: "jive.sh/@/cname", zone: "jive.sh", name: "@", type: "CNAME", values: ["jive-sh-docs.pages.dev"], ttlSeconds: Option.none() },
+        ]);
+        setFixtureDomain("docs.jive.sh");
 
         // Refusal on static-site-host.site update fails CI hard (exitCode 1).
         fake.write({
@@ -300,16 +351,40 @@ describe("hooks", () => {
         expect(refusedUpdate.exitCode).toBe(1);
         expect(refusedUpdate.stderr).toContain('requires the "administer" permission');
 
-        // Refusal on domain-host.record create fails CI hard (exitCode 1).
+        // Refusal on domain-host.recordSet get fails CI hard (exitCode 1).
         fake.write({
           ...emptySite,
           domain: Option.some("docs.jive.sh"),
           zones: [{ id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com"] }],
-          refusals: { "domain-host.record:create": 'Error: repository:1444982662 has no grant of "write" on the record "jive.sh"' },
+          refusals: {
+            "domain-host.recordSet:get:jive.sh/docs/cname": 'Error: repository:1444982662 has no grant of "read" on the recordSet "jive.sh/docs/cname"',
+          },
+        });
+        const refusedGet = await deploy("Production", mainContext);
+        expect(refusedGet.exitCode).toBe(1);
+        expect(refusedGet.stderr).toContain('domain-host.recordSet get requires the "read" permission on "jive.sh/docs/cname"');
+
+        // Refusal on domain-host.recordSet create fails CI hard (exitCode 1).
+        fake.write({
+          ...emptySite,
+          domain: Option.some("docs.jive.sh"),
+          zones: [{ id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com"] }],
+          refusals: { "domain-host.recordSet:create": 'Error: repository:1444982662 has no grant of "write" on the recordSet "jive.sh/docs/cname"' },
         });
         const refusedDns = await deploy("Production", mainContext);
         expect(refusedDns.exitCode).toBe(1);
-        expect(refusedDns.stderr).toContain('domain-host.record create requires the "write" permission');
+        expect(refusedDns.stderr).toContain('domain-host.recordSet create requires the "write" permission on "jive.sh/docs/cname"');
+
+        // Server-side CNAME conflict (existing A record set at the same hostname) fails CI hard (exitCode 1).
+        fake.write({
+          ...emptySite,
+          domain: Option.some("docs.jive.sh"),
+          zones: [{ id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com"] }],
+          recordSets: [{ id: "jive.sh/docs/a", zone: "jive.sh", name: "docs", type: "A", values: ["185.199.108.153"], ttlSeconds: Option.none() }],
+        });
+        const conflictDns = await deploy("Production", mainContext);
+        expect(conflictDns.exitCode).toBe(1);
+        expect(conflictDns.stderr).toContain('Conflicting A record set already exists at "docs" in zone "jive.sh"');
       } finally {
         writeFileSync(fixturePkgPath, originalPkg);
       }

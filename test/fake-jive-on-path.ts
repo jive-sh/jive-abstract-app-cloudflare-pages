@@ -26,7 +26,7 @@ export const emptySite: FakeJiveState = {
   previewBlobs: [],
   previews: [],
   zones: [],
-  records: [],
+  recordSets: [],
   publications: [],
   refusals: {},
   calls: [],

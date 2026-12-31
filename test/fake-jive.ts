@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 /**
  * Jive's command line as a deploy job runs it, `jive org <organization> on <resource> <action> --input @<file>`,
  * standing in for the organization's server and its Cloudflare connector: it keeps production files, isolated
- * preview deployments, attached custom domain, and DNS zones/records in the JSON file `FAKE_JIVE_STATE` names,
+ * preview deployments, attached custom domain, and DNS zones/record sets in the JSON file `FAKE_JIVE_STATE` names,
  * records each call there, and answers as the connector does.
  */
 
@@ -21,12 +21,12 @@ const FakeZone = Schema.Struct({
   name: Schema.String,
   nameServers: Schema.Array(Schema.String),
 });
-const FakeDnsRecord = Schema.Struct({
+const FakeDnsRecordSet = Schema.Struct({
   id: Schema.String,
   zone: Schema.String,
   name: Schema.String,
   type: Schema.String,
-  value: Schema.String,
+  values: Schema.Array(Schema.String),
   ttlSeconds: Schema.OptionFromNullOr(Schema.Number),
 });
 export const FakeJiveState = Schema.Struct({
@@ -37,7 +37,7 @@ export const FakeJiveState = Schema.Struct({
   previewBlobs: Schema.Array(Schema.String),
   previews: Schema.Array(PreviewRecord),
   zones: Schema.Array(FakeZone),
-  records: Schema.Array(FakeDnsRecord),
+  recordSets: Schema.Array(FakeDnsRecordSet),
   /** What `publication` / `previewPublication` answers, in turn; its last answer stays. */
   publications: Schema.Array(Schema.Unknown),
   /** The actions refused (keyed by `<resource>:<action>`, `<resource>:<action>:<id>`, or `<action>`), each with stderr text. */
@@ -53,7 +53,7 @@ const decodeArguments = Schema.decodeUnknownOption(
     Schema.Literal("org"),
     Schema.String,
     Schema.Literal("on"),
-    Schema.Literals(["static-site-host.site", "domain-host.zone", "domain-host.record"]),
+    Schema.Literals(["static-site-host.site", "domain-host.zone", "domain-host.recordSet"]),
     Schema.String,
     Schema.Literal("--input"),
     Schema.String,
@@ -73,11 +73,10 @@ const decodePublish = Schema.decodeUnknownSync(
 const decodePublishPreview = Schema.decodeUnknownSync(
   Schema.Struct({ id: Schema.String, branch: Schema.String, files: Schema.Array(Blob), message: Schema.String }),
 );
-const decodeRecordList = Schema.decodeUnknownSync(Schema.Struct({ parent: Schema.Struct({ zone: Schema.String }) }));
-const decodeRecordCreate = Schema.decodeUnknownSync(
-  Schema.Struct({ spec: Schema.Struct({ zone: Schema.String, name: Schema.String, type: Schema.String, value: Schema.String }) }),
+const decodeRecordSetCreate = Schema.decodeUnknownSync(
+  Schema.Struct({ spec: Schema.Struct({ zone: Schema.String, name: Schema.String, type: Schema.String, values: Schema.Array(Schema.String) }) }),
 );
-const decodeRecordUpdate = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String, changes: Schema.Struct({ value: Schema.String }) }));
+const decodeRecordSetUpdate = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String, changes: Schema.Struct({ values: Schema.Array(Schema.String) }) }));
 const encodeFound = Schema.encodeSync(
   Schema.Struct({ status: Schema.Literal("found"), headSha: Schema.OptionFromNullOr(Schema.String), files: Schema.Array(Blob) }),
 );
@@ -89,7 +88,7 @@ const encodeSiteResource = Schema.encodeSync(
     revision: Schema.OptionFromNullOr(Schema.String),
   }),
 );
-const encodeDnsRecord = Schema.encodeSync(FakeDnsRecord);
+const encodeDnsRecordSet = Schema.encodeSync(FakeDnsRecordSet);
 
 const gitBlobSha = (bytes: Uint8Array): string => createHash("sha1").update(`blob ${bytes.byteLength}\0`).update(bytes).digest("hex");
 
@@ -142,32 +141,55 @@ function main(): number {
     });
   }
 
-  if (resource === "domain-host.record") {
+  if (resource === "domain-host.recordSet") {
     switch (action) {
-      case "list": {
-        const { parent } = decodeRecordList(input);
-        const matching = state.records.filter((record) => record.zone.toLowerCase() === parent.zone.toLowerCase()).map((record) => encodeDnsRecord(record));
-        return answer({ status: "listed", resources: matching });
+      case "get": {
+        const { id } = decodeIdInput(input);
+        const normalizedId = id.toLowerCase();
+        const maybeExisting = Arr.findFirst(state.recordSets, (recordSet) => recordSet.id.toLowerCase() === normalizedId);
+        return Option.match(maybeExisting, {
+          onNone: () => answer({ status: "missing" }),
+          onSome: (recordSet) => answer({ status: "found", resource: encodeDnsRecordSet(recordSet) }),
+        });
       }
       case "create": {
-        const { spec } = decodeRecordCreate(input);
-        const created: (typeof FakeDnsRecord)["Type"] = {
-          id: `${spec.zone}/rec-${state.records.length + 1}`,
+        const { spec } = decodeRecordSetCreate(input);
+        const normalizedZone = spec.zone.toLowerCase();
+        const normalizedName = spec.name.toLowerCase();
+        const normalizedType = spec.type.toUpperCase();
+        const id = `${normalizedZone}/${normalizedName}/${normalizedType.toLowerCase()}`;
+        const existingAtHost = state.recordSets.filter(
+          (recordSet) => recordSet.zone.toLowerCase() === normalizedZone && recordSet.name.toLowerCase() === normalizedName,
+        );
+        if (normalizedType === "CNAME") {
+          const maybeConflict = Arr.findFirst(existingAtHost, (recordSet) => {
+            const type = recordSet.type.toUpperCase();
+            return type === "CNAME" || type === "A" || type === "AAAA";
+          });
+          if (Option.isSome(maybeConflict)) {
+            return refuse(
+              `Conflicting ${maybeConflict.value.type} record set already exists at "${spec.name}" in zone "${spec.zone}" (${maybeConflict.value.id})`,
+            );
+          }
+        }
+        const created: (typeof FakeDnsRecordSet)["Type"] = {
+          id,
           zone: spec.zone,
           name: spec.name,
-          type: spec.type.toUpperCase(),
-          value: spec.value,
+          type: normalizedType,
+          values: spec.values,
           ttlSeconds: Option.none(),
         };
-        return answer({ status: "ready", resource: encodeDnsRecord(created) }, { ...state, records: [...state.records, created] });
+        return answer({ status: "ready", resource: encodeDnsRecordSet(created) }, { ...state, recordSets: [...state.recordSets, created] });
       }
       case "update": {
-        const { id, changes } = decodeRecordUpdate(input);
-        const maybeExisting = Arr.findFirst(state.records, (record) => record.id === id);
+        const { id, changes } = decodeRecordSetUpdate(input);
+        const normalizedId = id.toLowerCase();
+        const maybeExisting = Arr.findFirst(state.recordSets, (recordSet) => recordSet.id.toLowerCase() === normalizedId);
         if (Option.isNone(maybeExisting)) return answer({ status: "missing" });
-        const updated: (typeof FakeDnsRecord)["Type"] = { ...maybeExisting.value, value: changes.value };
-        const records = state.records.map((record) => (record.id === id ? updated : record));
-        return answer({ status: "ready", resource: encodeDnsRecord(updated) }, { ...state, records });
+        const updated: (typeof FakeDnsRecordSet)["Type"] = { ...maybeExisting.value, values: changes.values };
+        const recordSets = state.recordSets.map((recordSet) => (recordSet.id.toLowerCase() === normalizedId ? updated : recordSet));
+        return answer({ status: "ready", resource: encodeDnsRecordSet(updated) }, { ...state, recordSets });
       }
       default:
         return refuse(`fake jive: no action ${resource} ${action}`);

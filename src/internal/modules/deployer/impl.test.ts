@@ -7,14 +7,14 @@ import { siteFileLimits } from "jive-resource-provider-static-site-host";
 import { gitBlobSha } from "../../common/git-blob";
 import { PackageJsonSchema, type PackageJson } from "../../public/manifest";
 import { DomainHostImpl } from "../domain-host/impl";
-import type { DnsRecord, DnsZone } from "../domain-host/interface";
+import type { DnsRecordSet, DnsZone } from "../domain-host/interface";
 import { AppCloudflarePagesModules, appCloudflarePagesModules } from "../index";
 import { PackageImpl } from "../package/impl";
 import { SiteImpl } from "../site/impl";
 import type { BuiltFile } from "../site/interface";
 import { StaticSiteHostImpl } from "../static-site-host/impl";
 import type { SiteAddress, SiteBlob, SiteInfo, SitePreview, SitePublication } from "../static-site-host/interface";
-import { BUILD_POLL_INTERVAL, BUILD_TIMEOUT, DeployerImpl, candidateZonesFor, canonicalDnsNameInZone, normalizeDnsName, stagingBatches } from "./impl";
+import { BUILD_POLL_INTERVAL, BUILD_TIMEOUT, DeployerImpl, candidateZonesFor, normalizeDnsName, relativeDnsNameInZone, stagingBatches } from "./impl";
 
 function test(name: string, body: () => EffectGen<void, unknown, never>) {
   buntest(name, async () => {
@@ -72,7 +72,13 @@ const TARGET_HOST = "jive-sh-docs.pages.dev";
 const JIVE_ZONE: DnsZone = { id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com", "ns2.cloudflare.com"] };
 const SUB_ZONE: DnsZone = { id: "sub.jive.sh", name: "sub.jive.sh", nameServers: ["ns1.cloudflare.com", "ns2.cloudflare.com"] };
 
-const dnsRecord = (input: { readonly id: string; readonly zone: string; readonly name: string; readonly type: string; readonly value: string }): DnsRecord => ({
+const dnsRecordSet = (input: {
+  readonly id: string;
+  readonly zone: string;
+  readonly name: string;
+  readonly type: string;
+  readonly values: ReadonlyArray<string>;
+}): DnsRecordSet => ({
   ...input,
   maybeTtlSeconds: Option.none(),
 });
@@ -89,7 +95,7 @@ const SITE: Built = { "index.html": "<h1>docs</h1>", "_astro/app.js": "console.l
 const bytesOf = (value: string | Uint8Array): Uint8Array => (typeof value === "string" ? new TextEncoder().encode(value) : value);
 const blobsOf = (built: Built): ReadonlyArray<SiteBlob> => Object.entries(built).map(([path, value]) => ({ path, sha: gitBlobSha(bytesOf(value)) }));
 
-type RecordSpec = { readonly zone: string; readonly name: string; readonly type: string; readonly value: string };
+type RecordSetSpec = { readonly zone: string; readonly name: string; readonly type: string; readonly values: ReadonlyArray<string> };
 
 interface Scenario {
   readonly environment: string;
@@ -105,9 +111,9 @@ interface Scenario {
   readonly getSite: Result.Result<SiteInfo, string>;
   readonly setDomain: (domain: string) => Result.Result<SiteInfo, string>;
   readonly getZone: (zone: string) => Result.Result<Option.Option<DnsZone>, string>;
-  readonly listRecords: (zone: string) => Result.Result<ReadonlyArray<DnsRecord>, string>;
-  readonly createRecord: (spec: RecordSpec) => Result.Result<DnsRecord, string>;
-  readonly updateRecord: (input: { readonly id: string; readonly value: string }) => Result.Result<DnsRecord, string>;
+  readonly getRecordSet: (id: string) => Result.Result<Option.Option<DnsRecordSet>, string>;
+  readonly createRecordSet: (spec: RecordSetSpec) => Result.Result<DnsRecordSet, string>;
+  readonly updateRecordSet: (input: { readonly id: string; readonly values: ReadonlyArray<string> }) => Result.Result<DnsRecordSet, string>;
 }
 
 const FIRST_PRODUCTION: Scenario = {
@@ -124,9 +130,9 @@ const FIRST_PRODUCTION: Scenario = {
   getSite: Result.succeed(siteInfo(Option.none())),
   setDomain: (domain) => Result.succeed(siteInfo(Option.some(domain))),
   getZone: (zone) => (zone === "jive.sh" ? Result.succeed(Option.some(JIVE_ZONE)) : Result.succeed(Option.none())),
-  listRecords: () => Result.succeed([]),
-  createRecord: (spec) => Result.succeed(dnsRecord({ id: `${spec.zone}/created-1`, ...spec })),
-  updateRecord: ({ id, value }) => Result.succeed(dnsRecord({ id, zone: "jive.sh", name: "docs.jive.sh", type: "CNAME", value })),
+  getRecordSet: () => Result.succeed(Option.none()),
+  createRecordSet: (spec) => Result.succeed(dnsRecordSet({ id: `${spec.zone.toLowerCase()}/${spec.name.toLowerCase()}/${spec.type.toLowerCase()}`, ...spec })),
+  updateRecordSet: ({ id, values }) => Result.succeed(dnsRecordSet({ id, zone: "jive.sh", name: "docs", type: "CNAME", values })),
 };
 
 const PRODUCTION_WITH_DOMAIN: Scenario = {
@@ -162,9 +168,9 @@ type Call =
   | { readonly method: "getSite"; readonly site: SiteAddress }
   | { readonly method: "setDomain"; readonly site: SiteAddress; readonly domain: string }
   | { readonly method: "getZone"; readonly organization: string; readonly zone: string }
-  | { readonly method: "listRecords"; readonly organization: string; readonly zone: string }
-  | { readonly method: "createRecord"; readonly organization: string; readonly spec: RecordSpec }
-  | { readonly method: "updateRecord"; readonly organization: string; readonly id: string; readonly value: string };
+  | { readonly method: "getRecordSet"; readonly organization: string; readonly id: string }
+  | { readonly method: "createRecordSet"; readonly organization: string; readonly spec: RecordSetSpec }
+  | { readonly method: "updateRecordSet"; readonly organization: string; readonly id: string; readonly values: ReadonlyArray<string> };
 
 function deployWith(scenario: Scenario) {
   const calls: Array<Call> = [];
@@ -252,17 +258,17 @@ function deployWith(scenario: Scenario) {
         yield* record({ method: "getZone", organization, zone });
         return yield* Effect.fromResult(scenario.getZone(zone));
       },
-      *listRecords(organization: string, zone: string) {
-        yield* record({ method: "listRecords", organization, zone });
-        return yield* Effect.fromResult(scenario.listRecords(zone));
+      *getRecordSet(organization: string, id: string) {
+        yield* record({ method: "getRecordSet", organization, id });
+        return yield* Effect.fromResult(scenario.getRecordSet(id));
       },
-      *createRecord(organization: string, spec: RecordSpec) {
-        yield* record({ method: "createRecord", organization, spec });
-        return yield* Effect.fromResult(scenario.createRecord(spec));
+      *createRecordSet(organization: string, spec: RecordSetSpec) {
+        yield* record({ method: "createRecordSet", organization, spec });
+        return yield* Effect.fromResult(scenario.createRecordSet(spec));
       },
-      *updateRecord(organization: string, input: { readonly id: string; readonly value: string }) {
-        yield* record({ method: "updateRecord", organization, ...input });
-        return yield* Effect.fromResult(scenario.updateRecord(input));
+      *updateRecordSet(organization: string, input: { readonly id: string; readonly values: ReadonlyArray<string> }) {
+        yield* record({ method: "updateRecordSet", organization, ...input });
+        return yield* Effect.fromResult(scenario.updateRecordSet(input));
       },
     }),
   );
@@ -342,13 +348,13 @@ describe("production deploy without custom domain", () => {
 });
 
 describe("production deploy with custom domain and DNS reconciliation", () => {
-  test("publishes first, attaches missing custom domain, walks suffixes under least-privilege zone grant, and creates CNAME", function* () {
+  test("publishes first, attaches missing custom domain, walks suffixes under least-privilege zone grant, and creates CNAME recordSet", function* () {
     const noDocsZone = Result.fail('repository:1444982662 has no grant of "read" on the zone "docs.jive.sh"');
     const { result, calls } = yield* deployWith({
       ...PRODUCTION_WITH_DOMAIN,
       getSite: Result.succeed(siteInfo(Option.none())),
       getZone: (zone) => (zone === "jive.sh" ? Result.succeed(Option.some(JIVE_ZONE)) : noDocsZone),
-      listRecords: () => Result.succeed([dnsRecord({ id: "jive.sh/apex-a", zone: "jive.sh", name: "jive.sh", type: "A", value: "192.0.2.1" })]),
+      getRecordSet: () => Result.succeed(Option.none()),
     });
     expect(result).toEqual(Result.void);
     expect(methods(calls)).toEqual([
@@ -362,30 +368,25 @@ describe("production deploy with custom domain and DNS reconciliation", () => {
       "setDomain",
       "getZone",
       "getZone",
-      "listRecords",
-      "createRecord",
+      "getRecordSet",
+      "createRecordSet",
     ]);
     expect(calls.slice(6)).toEqual([
       { method: "getSite", site: ADDRESS },
       { method: "setDomain", site: ADDRESS, domain: "docs.jive.sh" },
       { method: "getZone", organization: "jive-sh", zone: "docs.jive.sh" },
       { method: "getZone", organization: "jive-sh", zone: "jive.sh" },
-      { method: "listRecords", organization: "jive-sh", zone: "jive.sh" },
-      { method: "createRecord", organization: "jive-sh", spec: { zone: "jive.sh", name: "docs.jive.sh", type: "CNAME", value: TARGET_HOST } },
+      { method: "getRecordSet", organization: "jive-sh", id: "jive.sh/docs/cname" },
+      { method: "createRecordSet", organization: "jive-sh", spec: { zone: "jive.sh", name: "docs", type: "CNAME", values: [TARGET_HOST] } },
     ]);
   });
 
-  test("replaces differing Pages custom domain and updates existing CNAME without touching apex or sibling records", function* () {
+  test("replaces differing Pages custom domain and updates existing CNAME recordSet from jive-sh.github.io to jive-sh-docs.pages.dev", function* () {
     const { result, calls } = yield* deployWith({
       ...PRODUCTION_WITH_DOMAIN,
       getSite: Result.succeed(siteInfo(Option.some("old-docs.jive.sh"))),
-      listRecords: () =>
-        Result.succeed([
-          dnsRecord({ id: "jive.sh/apex-a", zone: "jive.sh", name: "jive.sh", type: "A", value: "192.0.2.10" }),
-          dnsRecord({ id: "jive.sh/apex-mx", zone: "jive.sh", name: "jive.sh", type: "MX", value: "10 mail.jive.sh" }),
-          dnsRecord({ id: "jive.sh/www-cname", zone: "jive.sh", name: "www.jive.sh", type: "CNAME", value: "www.other.example" }),
-          dnsRecord({ id: "jive.sh/docs-cname", zone: "jive.sh", name: "docs.jive.sh", type: "CNAME", value: "jive-sh.github.io" }),
-        ]),
+      getRecordSet: () =>
+        Result.succeed(Option.some(dnsRecordSet({ id: "jive.sh/docs/cname", zone: "jive.sh", name: "docs", type: "CNAME", values: ["jive-sh.github.io"] }))),
     });
     expect(result).toEqual(Result.void);
     expect(calls.slice(6)).toEqual([
@@ -393,21 +394,37 @@ describe("production deploy with custom domain and DNS reconciliation", () => {
       { method: "setDomain", site: ADDRESS, domain: "docs.jive.sh" },
       { method: "getZone", organization: "jive-sh", zone: "docs.jive.sh" },
       { method: "getZone", organization: "jive-sh", zone: "jive.sh" },
-      { method: "listRecords", organization: "jive-sh", zone: "jive.sh" },
-      { method: "updateRecord", organization: "jive-sh", id: "jive.sh/docs-cname", value: TARGET_HOST },
+      { method: "getRecordSet", organization: "jive-sh", id: "jive.sh/docs/cname" },
+      { method: "updateRecordSet", organization: "jive-sh", id: "jive.sh/docs/cname", values: [TARGET_HOST] },
     ]);
   });
 
-  test("is idempotent: skips setDomain and DNS writes when custom domain and CNAME already match", function* () {
+  test("is idempotent: skips setDomain and DNS writes when custom domain and CNAME recordSet already match", function* () {
     const { result, calls } = yield* deployWith({
       ...PRODUCTION_WITH_DOMAIN,
       getSite: Result.succeed(siteInfo(Option.some("DOCS.JIVE.SH"))),
-      listRecords: () =>
-        Result.succeed([dnsRecord({ id: "jive.sh/docs-cname", zone: "jive.sh", name: "docs.jive.sh.", type: "CNAME", value: `${TARGET_HOST}.` })]),
+      getRecordSet: () =>
+        Result.succeed(Option.some(dnsRecordSet({ id: "jive.sh/docs/cname", zone: "jive.sh", name: "docs", type: "CNAME", values: [`${TARGET_HOST}.`] }))),
     });
     expect(result).toEqual(Result.void);
     expect(methods(calls.slice(0, 6))).toEqual(["check", "blobs", "publishedFiles", "stageFiles", "publish", "publication"]);
-    expect(methods(calls.slice(6))).toEqual(["getSite", "getZone", "getZone", "listRecords"]);
+    expect(methods(calls.slice(6))).toEqual(["getSite", "getZone", "getZone", "getRecordSet"]);
+  });
+
+  test("updates existing CNAME recordSet when it holds multiple values", function* () {
+    const multi = dnsRecordSet({ id: "jive.sh/docs/cname", zone: "jive.sh", name: "docs", type: "CNAME", values: [TARGET_HOST, "other.example"] });
+    const { result, calls } = yield* deployWith({
+      ...PRODUCTION_WITH_DOMAIN,
+      getSite: Result.succeed(siteInfo(Option.some("docs.jive.sh"))),
+      getRecordSet: () => Result.succeed(Option.some(multi)),
+    });
+    expect(result).toEqual(Result.void);
+    expect(calls.slice(7)).toEqual([
+      { method: "getZone", organization: "jive-sh", zone: "docs.jive.sh" },
+      { method: "getZone", organization: "jive-sh", zone: "jive.sh" },
+      { method: "getRecordSet", organization: "jive-sh", id: "jive.sh/docs/cname" },
+      { method: "updateRecordSet", organization: "jive-sh", id: "jive.sh/docs/cname", values: [TARGET_HOST] },
+    ]);
   });
 
   test("selects a delegated sub-zone before checking its parent zone", function* () {
@@ -416,34 +433,29 @@ describe("production deploy with custom domain and DNS reconciliation", () => {
       maybeDomain: Option.some("docs.sub.jive.sh"),
       getSite: Result.succeed(siteInfo(Option.some("docs.sub.jive.sh"))),
       getZone: (zone) => (zone === "sub.jive.sh" ? Result.succeed(Option.some(SUB_ZONE)) : Result.succeed(Option.none())),
-      listRecords: () => Result.succeed([]),
+      getRecordSet: () => Result.succeed(Option.none()),
     });
     expect(result).toEqual(Result.void);
     expect(calls.slice(7)).toEqual([
       { method: "getZone", organization: "jive-sh", zone: "docs.sub.jive.sh" },
       { method: "getZone", organization: "jive-sh", zone: "sub.jive.sh" },
-      { method: "listRecords", organization: "jive-sh", zone: "sub.jive.sh" },
-      { method: "createRecord", organization: "jive-sh", spec: { zone: "sub.jive.sh", name: "docs.sub.jive.sh", type: "CNAME", value: TARGET_HOST } },
+      { method: "getRecordSet", organization: "jive-sh", id: "sub.jive.sh/docs/cname" },
+      { method: "createRecordSet", organization: "jive-sh", spec: { zone: "sub.jive.sh", name: "docs", type: "CNAME", values: [TARGET_HOST] } },
     ]);
   });
 
-  test("creates an apex CNAME alongside existing apex NS/MX/TXT records", function* () {
+  test("reconciles an apex CNAME recordSet under canonical id <zone>/@/cname with relative name @", function* () {
     const { result, calls } = yield* deployWith({
       ...PRODUCTION_WITH_DOMAIN,
       maybeDomain: Option.some("jive.sh"),
       getSite: Result.succeed(siteInfo(Option.some("jive.sh"))),
-      listRecords: () =>
-        Result.succeed([
-          dnsRecord({ id: "jive.sh/ns", zone: "jive.sh", name: "@", type: "NS", value: "ns1.cloudflare.com" }),
-          dnsRecord({ id: "jive.sh/mx", zone: "jive.sh", name: "jive.sh", type: "MX", value: "10 mail.jive.sh" }),
-          dnsRecord({ id: "jive.sh/txt", zone: "jive.sh", name: "jive.sh", type: "TXT", value: "v=spf1 ~all" }),
-        ]),
+      getRecordSet: () => Result.succeed(Option.none()),
     });
     expect(result).toEqual(Result.void);
     expect(calls.slice(7)).toEqual([
       { method: "getZone", organization: "jive-sh", zone: "jive.sh" },
-      { method: "listRecords", organization: "jive-sh", zone: "jive.sh" },
-      { method: "createRecord", organization: "jive-sh", spec: { zone: "jive.sh", name: "jive.sh", type: "CNAME", value: TARGET_HOST } },
+      { method: "getRecordSet", organization: "jive-sh", id: "jive.sh/@/cname" },
+      { method: "createRecordSet", organization: "jive-sh", spec: { zone: "jive.sh", name: "@", type: "CNAME", values: [TARGET_HOST] } },
     ]);
   });
 
@@ -488,57 +500,39 @@ describe("production deploy with custom domain and DNS reconciliation", () => {
     );
   });
 
-  test("fails CI hard when listing, creating, or updating DNS records is refused", function* () {
-    const listFailed = yield* deployWith({
+  test("fails CI hard when getRecordSet, createRecordSet, or updateRecordSet is refused or hits a server-side CNAME conflict", function* () {
+    const getFailed = yield* deployWith({
       ...PRODUCTION_WITH_DOMAIN,
       getSite: Result.succeed(siteInfo(Option.some("docs.jive.sh"))),
-      listRecords: () => Result.fail('has no grant of "read" on the record "*"'),
+      getRecordSet: () => Result.fail('has no grant of "read" on the recordSet "jive.sh/docs/cname"'),
     });
-    expect(listFailed.result).toEqual(Result.fail('has no grant of "read" on the record "*"'));
+    expect(getFailed.result).toEqual(Result.fail('has no grant of "read" on the recordSet "jive.sh/docs/cname"'));
+    expect(getFailed.calls.some((call) => call.method === "createRecordSet" || call.method === "updateRecordSet")).toBe(false);
 
     const createFailed = yield* deployWith({
       ...PRODUCTION_WITH_DOMAIN,
       getSite: Result.succeed(siteInfo(Option.some("docs.jive.sh"))),
-      listRecords: () => Result.succeed([]),
-      createRecord: () => Result.fail('has no grant of "write" on the record "jive.sh"'),
+      getRecordSet: () => Result.succeed(Option.none()),
+      createRecordSet: () => Result.fail('has no grant of "write" on the recordSet "jive.sh/docs/cname"'),
     });
-    expect(createFailed.result).toEqual(Result.fail('has no grant of "write" on the record "jive.sh"'));
+    expect(createFailed.result).toEqual(Result.fail('has no grant of "write" on the recordSet "jive.sh/docs/cname"'));
 
-    const existingCname = dnsRecord({ id: "jive.sh/rec-1", zone: "jive.sh", name: "docs.jive.sh", type: "CNAME", value: "jive-sh.github.io" });
+    const conflictFailed = yield* deployWith({
+      ...PRODUCTION_WITH_DOMAIN,
+      getSite: Result.succeed(siteInfo(Option.some("docs.jive.sh"))),
+      getRecordSet: () => Result.succeed(Option.none()),
+      createRecordSet: () => Result.fail('Conflicting A record set already exists at "docs" in zone "jive.sh" (jive.sh/docs/a)'),
+    });
+    expect(conflictFailed.result).toEqual(Result.fail('Conflicting A record set already exists at "docs" in zone "jive.sh" (jive.sh/docs/a)'));
+
+    const existingCname = dnsRecordSet({ id: "jive.sh/docs/cname", zone: "jive.sh", name: "docs", type: "CNAME", values: ["jive-sh.github.io"] });
     const updateFailed = yield* deployWith({
       ...PRODUCTION_WITH_DOMAIN,
       getSite: Result.succeed(siteInfo(Option.some("docs.jive.sh"))),
-      listRecords: () => Result.succeed([existingCname]),
-      updateRecord: () => Result.fail('has no grant of "write" on the record "jive.sh/rec-1"'),
+      getRecordSet: () => Result.succeed(Option.some(existingCname)),
+      updateRecordSet: () => Result.fail('has no grant of "write" on the recordSet "jive.sh/docs/cname"'),
     });
-    expect(updateFailed.result).toEqual(Result.fail('has no grant of "write" on the record "jive.sh/rec-1"'));
-  });
-
-  test("fails CI hard without mutating DNS when conflicting A/AAAA or duplicate CNAME records exist at the custom domain", function* () {
-    const conflictingA = yield* deployWith({
-      ...PRODUCTION_WITH_DOMAIN,
-      getSite: Result.succeed(siteInfo(Option.some("docs.jive.sh"))),
-      listRecords: () => Result.succeed([dnsRecord({ id: "jive.sh/a-1", zone: "jive.sh", name: "docs.jive.sh", type: "A", value: "185.199.108.153" })]),
-    });
-    expect(conflictingA.result).toEqual(
-      Result.fail(
-        'Cannot create DNS CNAME docs.jive.sh -> jive-sh-docs.pages.dev in zone "jive.sh": conflicting A (185.199.108.153) record already exists at "docs.jive.sh". Remove the conflicting record through the product that owns it first.',
-      ),
-    );
-    expect(conflictingA.calls.some((call) => call.method === "createRecord" || call.method === "updateRecord")).toBe(false);
-
-    const duplicateCnames = yield* deployWith({
-      ...PRODUCTION_WITH_DOMAIN,
-      getSite: Result.succeed(siteInfo(Option.some("docs.jive.sh"))),
-      listRecords: () =>
-        Result.succeed([
-          dnsRecord({ id: "jive.sh/c-1", zone: "jive.sh", name: "docs.jive.sh", type: "CNAME", value: "a.example" }),
-          dnsRecord({ id: "jive.sh/c-2", zone: "jive.sh", name: "docs.jive.sh", type: "CNAME", value: "b.example" }),
-        ]),
-    });
-    expect(duplicateCnames.result).toEqual(
-      Result.fail('Multiple CNAME records exist for "docs.jive.sh" in zone "jive.sh" (a.example, b.example); remove duplicate records before deploying'),
-    );
+    expect(updateFailed.result).toEqual(Result.fail('has no grant of "write" on the recordSet "jive.sh/docs/cname"'));
   });
 });
 
@@ -589,11 +583,14 @@ describe("DNS helpers", () => {
     expect(candidateZonesFor("jive.sh")).toEqual(["jive.sh"]);
   });
 
-  buntest("normalizeDnsName and canonicalDnsNameInZone normalize case, trailing dots, and relative names", () => {
+  buntest("normalizeDnsName and relativeDnsNameInZone normalize case, trailing dots, apex, and subdomains", () => {
     expect(normalizeDnsName("  Docs.Jive.Sh. ")).toBe("docs.jive.sh");
-    expect(canonicalDnsNameInZone("@", "jive.sh")).toBe("jive.sh");
-    expect(canonicalDnsNameInZone("docs", "jive.sh")).toBe("docs.jive.sh");
-    expect(canonicalDnsNameInZone("DOCS.JIVE.SH.", "jive.sh")).toBe("docs.jive.sh");
+    expect(relativeDnsNameInZone("jive.sh", "jive.sh")).toBe("@");
+    expect(relativeDnsNameInZone("JIVE.SH.", "jive.sh.")).toBe("@");
+    expect(relativeDnsNameInZone("docs.jive.sh", "jive.sh")).toBe("docs");
+    expect(relativeDnsNameInZone("Docs.Jive.Sh.", "Jive.Sh.")).toBe("docs");
+    expect(relativeDnsNameInZone("a.b.jive.sh", "jive.sh")).toBe("a.b");
+    expect(relativeDnsNameInZone("docs.sub.jive.sh", "sub.jive.sh")).toBe("docs");
   });
 });
 

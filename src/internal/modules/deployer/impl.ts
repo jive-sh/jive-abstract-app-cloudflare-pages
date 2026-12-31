@@ -19,13 +19,16 @@ export function normalizeDnsName(name: string): string {
   return name.trim().toLowerCase().replace(/\.+$/, "");
 }
 
-/** Resolves a DNS record name inside `zone` (`@`, relative label, or FQDN) to its normalized FQDN. */
-export function canonicalDnsNameInZone(name: string, zone: string): string {
+/**
+ * Relative DNS record name for `domain` inside `zone` (`"@"` when `domain` is the zone apex, otherwise the lowercase
+ * prefix stripped of `.${normalizedZone}`).
+ */
+export function relativeDnsNameInZone(domain: string, zone: string): string {
   const normalizedZone = normalizeDnsName(zone);
-  const normalizedName = normalizeDnsName(name);
-  if (normalizedName === "" || normalizedName === "@" || normalizedName === normalizedZone) return normalizedZone;
-  if (normalizedName.endsWith(`.${normalizedZone}`)) return normalizedName;
-  return `${normalizedName}.${normalizedZone}`;
+  const normalizedDomain = normalizeDnsName(domain);
+  if (normalizedDomain === "" || normalizedDomain === "@" || normalizedDomain === normalizedZone) return "@";
+  if (normalizedDomain.endsWith(`.${normalizedZone}`)) return normalizedDomain.slice(0, -(normalizedZone.length + 1));
+  return normalizedDomain;
 }
 
 /**
@@ -164,8 +167,9 @@ export class DeployerImpl
   }
 
   /**
-   * Idempotently attaches `domain` on Cloudflare Pages (`static-site-host.site`) and reconciles the DNS `CNAME` record
-   * (`<domain> -> <project>.pages.dev`) via `domain-host`. Fails hard if either step cannot complete.
+   * Idempotently attaches `domain` on Cloudflare Pages (`static-site-host.site`) and reconciles the hostname+type-scoped
+   * DNS `CNAME` record set (`<zone>/<relativeName>/cname -> <project>.pages.dev`) via `domain-host.recordSet`. Fails
+   * hard if either step cannot complete.
    */
   private *reconcileCustomDomain(input: {
     readonly site: SiteAddress;
@@ -187,42 +191,24 @@ export class DeployerImpl
     }
 
     const zone = yield* this.resolveZone(site.organization, domain);
-    const records = yield* DomainHost.listRecords(site.organization, zone.name);
-    const atDomain = records.filter((record) => canonicalDnsNameInZone(record.name, zone.name) === normalizedDomain);
-    const cnames = atDomain.filter((record) => record.type.toUpperCase() === "CNAME");
-    if (cnames.length > 1) {
-      return yield* Effect.fail(
-        `Multiple CNAME records exist for "${domain}" in zone "${zone.name}" (${cnames.map(({ value }) => value).join(", ")}); remove duplicate records before deploying`,
-      );
-    }
-    const maybeExistingCname = Arr.head(cnames);
-    if (Option.isSome(maybeExistingCname)) {
-      const existing = maybeExistingCname.value;
-      if (normalizeDnsName(existing.value) === normalizeDnsName(targetHost)) {
-        yield* Effect.log(`DNS CNAME ${domain} -> ${targetHost} is already configured in zone ${zone.name}`);
+    const relativeName = relativeDnsNameInZone(domain, zone.name);
+    const recordSetId = `${normalizeDnsName(zone.name)}/${relativeName}/cname`;
+    const maybeExisting = yield* DomainHost.getRecordSet(site.organization, recordSetId);
+    if (Option.isSome(maybeExisting)) {
+      const existing = maybeExisting.value;
+      if (existing.values.length === 1 && Option.exists(Arr.head(existing.values), (value) => normalizeDnsName(value) === normalizeDnsName(targetHost))) {
+        yield* Effect.log(`DNS CNAME ${domain} -> ${targetHost} is already configured in zone ${zone.name} (${recordSetId})`);
         return;
       }
-      yield* Effect.log(`Updating DNS CNAME ${domain} in zone ${zone.name} from ${existing.value} to ${targetHost}`);
-      yield* DomainHost.updateRecord(site.organization, { id: existing.id, value: targetHost });
-      yield* Effect.log(`Updated DNS CNAME ${domain} -> ${targetHost} in zone ${zone.name}`);
+      yield* Effect.log(`Updating DNS CNAME ${domain} (${recordSetId}) from [${existing.values.join(", ")}] to ${targetHost}`);
+      yield* DomainHost.updateRecordSet(site.organization, { id: existing.id, values: [targetHost] });
+      yield* Effect.log(`Updated DNS CNAME ${domain} -> ${targetHost} (${recordSetId})`);
       return;
     }
 
-    const conflictingAddresses = atDomain.filter((record) => {
-      const upper = record.type.toUpperCase();
-      return upper === "A" || upper === "AAAA";
-    });
-    if (conflictingAddresses.length > 0) {
-      const described = conflictingAddresses.map(({ type, value }) => `${type} (${value})`).join(", ");
-      const plural = conflictingAddresses.length > 1;
-      return yield* Effect.fail(
-        `Cannot create DNS CNAME ${domain} -> ${targetHost} in zone "${zone.name}": conflicting ${described} record${plural ? "s" : ""} already exist${plural ? "" : "s"} at "${domain}". Remove the conflicting record${plural ? "s" : ""} through the product that owns ${plural ? "them" : "it"} first.`,
-      );
-    }
-
-    yield* Effect.log(`Creating DNS CNAME ${domain} -> ${targetHost} in zone ${zone.name}`);
-    yield* DomainHost.createRecord(site.organization, { zone: zone.name, name: domain, type: "CNAME", value: targetHost });
-    yield* Effect.log(`Created DNS CNAME ${domain} -> ${targetHost} in zone ${zone.name}`);
+    yield* Effect.log(`Creating DNS CNAME ${domain} -> ${targetHost} (${recordSetId})`);
+    yield* DomainHost.createRecordSet(site.organization, { zone: zone.name, name: relativeName, type: "CNAME", values: [targetHost] });
+    yield* Effect.log(`Created DNS CNAME ${domain} -> ${targetHost} (${recordSetId})`);
   }
 
   /**
