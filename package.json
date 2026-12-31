@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "license": "MIT",
   "name": "jive-abstract-app-cloudflare-pages",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Jive abstract for static sites served by Cloudflare Pages: builds the site, deploys isolated pull-request previews and main-branch production releases through its Jive organization's static-site-host connector (jive org <owner> on static-site-host.site), and waits until Cloudflare Pages serves them",
   "type": "module",
   "peerDependencies": {
@@ -13,7 +13,7 @@
     "@effect/platform-bun": "^4.0.0",
     "convex": "1.51.1",
     "effective-modules": "0.3.1-effect4",
-    "jive-abstract-library": "0.35.0",
+    "jive-abstract-library": "0.36.1",
     "jive-resource-provider-static-site-host": "0.3.1"
   },
   "devDependencies": {
