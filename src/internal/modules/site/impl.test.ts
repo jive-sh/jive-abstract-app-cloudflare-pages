@@ -11,8 +11,8 @@ import { SiteImpl } from "./impl";
 import type { ISite } from "./interface";
 
 /**
- * SiteImpl on a real folder on disk: verifies build script invocation, index.html requirement, clean file listing
- * (rejecting symlinks and .git metadata), and git blob SHA-1 computation.
+ * SiteImpl on a real folder on disk: verifies `bun run build` invocation, `dist/index.html` requirement, clean file
+ * listing (rejecting symlinks and `.git` metadata), and git blob SHA-1 computation.
  */
 
 function test(name: string, body: () => EffectGen<void, unknown, never>) {
@@ -21,10 +21,9 @@ function test(name: string, body: () => EffectGen<void, unknown, never>) {
   });
 }
 
-const outputDir = resolve(import.meta.dir, "../../../../node_modules/.cache/cloudflare-site-files-test");
+const packageRoot = resolve(import.meta.dir, "../../../../node_modules/.cache/cloudflare-site-files-test");
+const outputDir = join(packageRoot, "dist");
 const config: AppCloudflarePagesConfig = {
-  buildScript: "build",
-  outputDir,
   domain: Option.some("docs.jive.sh"),
   previews: true,
 };
@@ -36,24 +35,33 @@ const SITE: Record<string, string> = {
 };
 
 beforeEach(async () => {
-  rmSync(outputDir, { recursive: true, force: true });
+  rmSync(packageRoot, { recursive: true, force: true });
   await Promise.all(Object.entries(SITE).map(([path, text]) => Bun.write(join(outputDir, path), text)));
 });
-afterAll(() => rmSync(outputDir, { recursive: true, force: true }));
+afterAll(() => rmSync(packageRoot, { recursive: true, force: true }));
 
-const run = <A>(body: (site: ISite) => EffectGen<A, string>) =>
-  pipe(
+const run = <A>(body: (site: ISite) => EffectGen<A, string>) => {
+  const osPlatform = OSPlatformImpl.mockLayer({
+    *getCurrentDirectory() {
+      return packageRoot;
+    },
+  });
+  return pipe(
     Effect.result(
       effunct(function* (): EffectGen<A, string, AppCloudflarePagesModules.Site> {
         return yield* body(yield* appCloudflarePagesModules.Site);
       })(),
     ),
-    Effect.provide(pipe(SiteImpl.Layer, Layer.provideMerge(OSPlatformImpl.Layer), Layer.provideMerge(BunFileSystem.layer))),
+    Effect.provide(pipe(SiteImpl.Layer, Layer.provide(osPlatform), Layer.provide(BunFileSystem.layer))),
   );
+};
 
 function build(exitCode: number) {
   const spawned: Array<SpawnProcessInput> = [];
   const osPlatform = OSPlatformImpl.mockLayer({
+    *getCurrentDirectory() {
+      return packageRoot;
+    },
     *spawnProcess(process: SpawnProcessInput) {
       yield* Effect.sync(() => spawned.push(process));
       return { exitCode, stdout: "", stderr: "" };
@@ -71,7 +79,7 @@ function build(exitCode: number) {
 }
 
 describe("build", () => {
-  test("runs bun run <buildScript> and succeeds when index.html exists", function* () {
+  test("runs bun run build and succeeds when dist/index.html exists", function* () {
     const { result, spawned } = yield* build(0);
     expect(result._tag).toBe("Success");
     expect(spawned).toEqual([
@@ -90,13 +98,15 @@ describe("build", () => {
     expect(result).toEqual(expect.objectContaining({ _tag: "Failure", failure: "bun run build exited with code 3" }));
   });
 
-  test("fails, naming outputDir, when the build script wrote no index.html", function* () {
+  test("fails, naming dist/index.html, when the build script wrote no index.html", function* () {
     rmSync(join(outputDir, "index.html"));
     const { result } = yield* build(0);
     expect(result).toEqual(
       expect.objectContaining({
         _tag: "Failure",
-        failure: expect.stringContaining(`is jive.app-cloudflare-pages.outputDir "${outputDir}" where it writes the site?`),
+        failure: expect.stringContaining(
+          'bun run build wrote no dist/index.html, which Cloudflare Pages serves at the site\'s root; ensure the "build" script writes its output into "dist/"',
+        ),
       }),
     );
   });
@@ -104,34 +114,34 @@ describe("build", () => {
 
 describe("check and files", () => {
   test("passes a clean built site and lists every regular file in sorted POSIX order", function* () {
-    expect((yield* run((site) => site.check(config)))._tag).toBe("Success");
-    expect(yield* run((site) => site.files(config))).toEqual(expect.objectContaining({ _tag: "Success", success: Object.keys(SITE).sort() }));
+    expect((yield* run((site) => site.check()))._tag).toBe("Success");
+    expect(yield* run((site) => site.files())).toEqual(expect.objectContaining({ _tag: "Success", success: Object.keys(SITE).sort() }));
   });
 
-  test("fails check when index.html is missing", function* () {
+  test("fails check when dist/index.html is missing", function* () {
     rmSync(join(outputDir, "index.html"));
-    expect(yield* run((site) => site.check(config))).toEqual(
-      expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining(`${join(outputDir, "index.html")} is missing`) }),
+    expect(yield* run((site) => site.check())).toEqual(
+      expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("dist/index.html is missing") }),
     );
   });
 
-  test("refuses a symbolic link inside outputDir", function* () {
+  test("refuses a symbolic link inside dist/", function* () {
     symlinkSync("/etc/hostname", join(outputDir, "guides", "leak.txt"));
-    expect(yield* run((site) => site.check(config))).toEqual(
+    expect(yield* run((site) => site.check())).toEqual(
       expect.objectContaining({
         _tag: "Failure",
-        failure: `${join(outputDir, "guides/leak.txt")} is a SymbolicLink, not a file; the site may hold only files and folders`,
+        failure: "dist/guides/leak.txt is a SymbolicLink, not a file; the site may hold only files and folders",
       }),
     );
   });
 
-  test("refuses a .git directory inside outputDir", function* () {
+  test("refuses a .git directory inside dist/", function* () {
     mkdirSync(join(outputDir, ".git"), { recursive: true });
     writeFileSync(join(outputDir, ".git", "HEAD"), "ref: refs/heads/main\n");
-    expect(yield* run((site) => site.check(config))).toEqual(
+    expect(yield* run((site) => site.check())).toEqual(
       expect.objectContaining({
         _tag: "Failure",
-        failure: `${join(outputDir, ".git")} is a .git entry; the built site may not contain Git metadata`,
+        failure: "dist/.git is a .git entry; the built site may not contain Git metadata",
       }),
     );
   });
@@ -140,7 +150,7 @@ describe("check and files", () => {
 describe("blobs and contents", () => {
   test("computes git blob SHA-1 and byte length for each file", function* () {
     writeFileSync(join(outputDir, "logo.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x0d, 0x0a]));
-    const result = yield* run((site) => site.blobs(config));
+    const result = yield* run((site) => site.blobs());
     if (result._tag !== "Success") throw new Error(JSON.stringify(result));
     for (const { path, sha, size } of result.success) {
       const hashed = Bun.spawnSync(["git", "hash-object", "--no-filters", join(outputDir, path)], { stdout: "pipe" });

@@ -15,8 +15,6 @@
   },
   "jive": {
     "app-cloudflare-pages": {
-      "buildScript": "build",
-      "outputDir": "dist",
       "domain": null,
       "previews": true
     }

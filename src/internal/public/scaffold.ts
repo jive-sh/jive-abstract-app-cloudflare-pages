@@ -115,7 +115,7 @@ function readme(input: ScaffoldInput): string {
     "through the repository's Jive organization (`jive org <owner> on static-site-host.site`).",
     "",
     "- `src/index.html` is the site; `bun run build` bundles it into `dist/` with Bun's HTML bundler. Replace the",
-    `  \`build\` script with any generator that writes the site into \`jive.${ABSTRACT_KEY}.outputDir\`.`,
+    "  `build` script with any generator that writes the site into `dist/`.",
     "- `bun run dev` keeps `package.schema.json` current, so your editor checks the `jive` block in `package.json`.",
     "- `bun run jive:cicd:audit` validates `package.json` and `package.schema.json`, type-checks, tests, lints and",
     "  format-checks the site's own code, then verifies the built site.",
@@ -144,8 +144,6 @@ export function scaffoldFiles(input: ScaffoldInput): ScaffoldFiles {
       },
       jive: {
         [ABSTRACT_KEY]: encodeSite({
-          buildScript: "build",
-          outputDir: "dist",
           domain: input.domain,
           previews: input.previews,
         }),

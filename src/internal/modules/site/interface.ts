@@ -1,24 +1,24 @@
 import type { EffectGen } from "effective-modules";
 import type { AppCloudflarePagesConfig } from "../../public/manifest";
 
-/** The built site in `outputDir`: what Cloudflare Pages serves once deployed. */
+/** The built site in `dist/`: what Cloudflare Pages serves once deployed. */
 export interface ISite {
-  /** Runs the package's `buildScript` and checks it wrote `index.html` into `outputDir`. */
+  /** Runs `bun run build` and checks it wrote `dist/index.html`. */
   build(config: AppCloudflarePagesConfig): EffectGen<void, string>;
-  /** Checks `outputDir` holds a site the build finished (`index.html` exists and only regular files/folders are present). */
-  check(config: AppCloudflarePagesConfig): EffectGen<void, string>;
+  /** Checks `dist/` holds a site the build finished (`dist/index.html` exists and only regular files/folders are present). */
+  check(): EffectGen<void, string>;
   /**
-   * Lists every file under `outputDir` as sorted POSIX paths relative to `outputDir`. Fails on symbolic links,
-   * special files, or a `.git` entry inside `outputDir` so only regular site files are uploaded.
+   * Lists every file under `dist/` as sorted POSIX paths relative to `dist/`. Fails on symbolic links,
+   * special files, or a `.git` entry inside `dist/` so only regular site files are uploaded.
    */
-  files(config: AppCloudflarePagesConfig): EffectGen<ReadonlyArray<string>, string>;
+  files(): EffectGen<ReadonlyArray<string>, string>;
   /** Each file `files` lists, with the git blob SHA-1 of its bytes and its size, as a static site host names it. */
-  blobs(config: AppCloudflarePagesConfig): EffectGen<ReadonlyArray<BuiltFile>, string>;
-  /** The bytes of one file of the site, by its path from `outputDir`. */
-  contents(config: AppCloudflarePagesConfig, path: string): EffectGen<Uint8Array, string>;
+  blobs(): EffectGen<ReadonlyArray<BuiltFile>, string>;
+  /** The bytes of one file of the site, by its path from `dist/`. */
+  contents(path: string): EffectGen<Uint8Array, string>;
 }
 
-/** A file of the built site: its POSIX path from `outputDir`, the git blob SHA-1 of its bytes, and how many bytes it has. */
+/** A file of the built site: its POSIX path from `dist/`, the git blob SHA-1 of its bytes, and how many bytes it has. */
 export interface BuiltFile {
   readonly path: string;
   readonly sha: string;

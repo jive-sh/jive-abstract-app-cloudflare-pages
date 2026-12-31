@@ -19,6 +19,14 @@ export interface SitePreview {
   readonly url: string;
 }
 
+/** Current state of a site on the organization's static site host. */
+export interface SiteInfo {
+  readonly id: string;
+  readonly url: string;
+  readonly maybeDomain: Option.Option<string>;
+  readonly maybeRevision: Option.Option<string>;
+}
+
 /** How far the host is with a published or preview revision. */
 export type SitePublication = { readonly status: "building" } | { readonly status: "served" } | { readonly status: "failed"; readonly reason: string };
 
@@ -27,6 +35,10 @@ export type SitePublication = { readonly status: "building" } | { readonly statu
  * A site the host has no record of fails, naming the organization deploy that sets it up.
  */
 export interface IStaticSiteHost {
+  /** Reads the site's current metadata, including any attached custom domain. Requires `publish`. */
+  get(site: SiteAddress): EffectGen<SiteInfo, string>;
+  /** Attaches or updates the site's custom production domain on the host. Requires `administer`. */
+  setDomain(site: SiteAddress, domain: string): EffectGen<SiteInfo, string>;
   /** The revision the site serves in production now and its files; none before the first publish. Requires `publish`. */
   publishedFiles(site: SiteAddress): EffectGen<{ readonly maybeHead: Option.Option<string>; readonly files: ReadonlyArray<SiteBlob> }, string>;
   /** Gives the host these files' contents ahead of `publish`, failing unless it answers each file's own blob. Requires `publish`. */

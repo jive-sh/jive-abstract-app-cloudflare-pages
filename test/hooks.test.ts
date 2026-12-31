@@ -227,6 +227,93 @@ describe("hooks", () => {
       expect(stderr).toContain('has no grant of "preview"');
       expect(actions()).toEqual(["org jive-sh on static-site-host.site stagePreviewFiles"]);
     });
+
+    test("Production deploy with custom domain reconciles Pages domain and DNS CNAME; Preview skips both; refusals fail non-zero", async () => {
+      const fixturePkgPath = join(fixture, "package.json");
+      const originalPkg = readFileSync(fixturePkgPath, "utf8");
+      const parsed: Record<string, unknown> = JSON.parse(originalPkg);
+      writeFileSync(
+        fixturePkgPath,
+        `${JSON.stringify({ ...parsed, jive: { "app-cloudflare-pages": { domain: "docs.jive.sh", previews: true } } }, JSON.parse("null"), 2)}\n`,
+      );
+      try {
+        // Preview deploy must NEVER touch static-site-host.site get/update or domain-host.
+        const preview = await deploy("Preview", prContext);
+        expect({ exitCode: preview.exitCode, stderr: preview.exitCode === 0 ? "" : preview.stderr }).toEqual({ exitCode: 0, stderr: "" });
+        const site = "org jive-sh on static-site-host.site";
+        expect(actions()).toEqual([`${site} stagePreviewFiles`, `${site} publishPreview`, `${site} previewPublication`]);
+
+        // Production deploy with least-privilege zone grant on jive.sh (docs.jive.sh refused) migrates CNAME from GitHub Pages -> Cloudflare Pages.
+        const initialRecord = {
+          id: "jive.sh/rec-docs",
+          zone: "jive.sh",
+          name: "docs.jive.sh",
+          type: "CNAME",
+          value: "jive-sh.github.io",
+          ttlSeconds: Option.none(),
+        };
+        fake.write({
+          ...emptySite,
+          zones: [{ id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com"] }],
+          records: [initialRecord],
+          refusals: { "domain-host.zone:get:docs.jive.sh": 'Error: repository:1444982662 has no grant of "read" on the zone "docs.jive.sh"' },
+        });
+        const firstProd = await deploy("Production", mainContext);
+        expect({ exitCode: firstProd.exitCode, stderr: firstProd.exitCode === 0 ? "" : firstProd.stderr }).toEqual({ exitCode: 0, stderr: "" });
+        expect(actions()).toEqual([
+          `${site} publishedFiles`,
+          `${site} stageFiles`,
+          `${site} publish`,
+          `${site} publication`,
+          `${site} get`,
+          `${site} update`,
+          "org jive-sh on domain-host.zone get",
+          "org jive-sh on domain-host.zone get",
+          "org jive-sh on domain-host.record list",
+          "org jive-sh on domain-host.record update",
+        ]);
+        expect(fake.read().domain).toEqual(Option.some("docs.jive.sh"));
+        expect(fake.read().records).toEqual([
+          { id: "jive.sh/rec-docs", zone: "jive.sh", name: "docs.jive.sh", type: "CNAME", value: "jive-sh-docs.pages.dev", ttlSeconds: Option.none() },
+        ]);
+
+        // Second Production deploy is idempotent: skips both static-site-host.site update and domain-host.record update.
+        fake.write({ ...fake.read(), calls: [] });
+        const secondProd = await deploy("Production", mainContext);
+        expect({ exitCode: secondProd.exitCode, stderr: secondProd.exitCode === 0 ? "" : secondProd.stderr }).toEqual({ exitCode: 0, stderr: "" });
+        expect(actions()).toEqual([
+          `${site} publishedFiles`,
+          `${site} publish`,
+          `${site} publication`,
+          `${site} get`,
+          "org jive-sh on domain-host.zone get",
+          "org jive-sh on domain-host.zone get",
+          "org jive-sh on domain-host.record list",
+        ]);
+
+        // Refusal on static-site-host.site update fails CI hard (exitCode 1).
+        fake.write({
+          ...emptySite,
+          refusals: { "static-site-host.site:update": 'Error: repository:1444982662 has no grant of "administer" on the site "jive-sh/docs"' },
+        });
+        const refusedUpdate = await deploy("Production", mainContext);
+        expect(refusedUpdate.exitCode).toBe(1);
+        expect(refusedUpdate.stderr).toContain('requires the "administer" permission');
+
+        // Refusal on domain-host.record create fails CI hard (exitCode 1).
+        fake.write({
+          ...emptySite,
+          domain: Option.some("docs.jive.sh"),
+          zones: [{ id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com"] }],
+          refusals: { "domain-host.record:create": 'Error: repository:1444982662 has no grant of "write" on the record "jive.sh"' },
+        });
+        const refusedDns = await deploy("Production", mainContext);
+        expect(refusedDns.exitCode).toBe(1);
+        expect(refusedDns.stderr).toContain('domain-host.record create requires the "write" permission');
+      } finally {
+        writeFileSync(fixturePkgPath, originalPkg);
+      }
+    });
   });
 });
 
@@ -330,8 +417,6 @@ describe("create and audit", () => {
     const decoded = Schema.decodeUnknownSync(Schema.fromJsonString(PackageJsonSchema))(templatePkg);
     expect(decoded.name).toBe("example-app-cloudflare-pages");
     expect(decoded.jive["app-cloudflare-pages"]).toEqual({
-      buildScript: "build",
-      outputDir: "dist",
       domain: Option.none(),
       previews: true,
     });

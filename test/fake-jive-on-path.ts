@@ -20,10 +20,13 @@ const encodeState = Schema.encodeSync(Schema.fromJsonString(FakeJiveState));
 
 export const emptySite: FakeJiveState = {
   headSha: Option.none(),
+  domain: Option.none(),
   files: [],
   blobs: [],
   previewBlobs: [],
   previews: [],
+  zones: [],
+  records: [],
   publications: [],
   refusals: {},
   calls: [],

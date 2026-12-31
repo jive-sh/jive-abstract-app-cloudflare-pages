@@ -3,10 +3,10 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
 /**
- * Jive's command line as a deploy job runs it, `jive org <organization> on static-site-host.site <action> --input @<file>`,
- * standing in for the organization's server and its Cloudflare connector: it keeps production files and isolated
- * preview deployments separate in the JSON file `FAKE_JIVE_STATE` names, records each call there, and answers as the
- * connector does.
+ * Jive's command line as a deploy job runs it, `jive org <organization> on <resource> <action> --input @<file>`,
+ * standing in for the organization's server and its Cloudflare connector: it keeps production files, isolated
+ * preview deployments, attached custom domain, and DNS zones/records in the JSON file `FAKE_JIVE_STATE` names,
+ * records each call there, and answers as the connector does.
  */
 
 const Blob = Schema.Struct({ path: Schema.String, sha: Schema.String });
@@ -16,15 +16,31 @@ const PreviewRecord = Schema.Struct({
   url: Schema.String,
   files: Schema.Array(Blob),
 });
+const FakeZone = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  nameServers: Schema.Array(Schema.String),
+});
+const FakeDnsRecord = Schema.Struct({
+  id: Schema.String,
+  zone: Schema.String,
+  name: Schema.String,
+  type: Schema.String,
+  value: Schema.String,
+  ttlSeconds: Schema.OptionFromNullOr(Schema.Number),
+});
 export const FakeJiveState = Schema.Struct({
   headSha: Schema.OptionFromNullOr(Schema.String),
+  domain: Schema.OptionFromNullOr(Schema.String),
   files: Schema.Array(Blob),
   blobs: Schema.Array(Schema.String),
   previewBlobs: Schema.Array(Schema.String),
   previews: Schema.Array(PreviewRecord),
+  zones: Schema.Array(FakeZone),
+  records: Schema.Array(FakeDnsRecord),
   /** What `publication` / `previewPublication` answers, in turn; its last answer stays. */
   publications: Schema.Array(Schema.Unknown),
-  /** The actions refused, each with what the command prints on stderr. */
+  /** The actions refused (keyed by `<resource>:<action>`, `<resource>:<action>:<id>`, or `<action>`), each with stderr text. */
   refusals: Schema.Record(Schema.String, Schema.String),
   calls: Schema.Array(Schema.Struct({ args: Schema.Array(Schema.String), input: Schema.Unknown })),
 });
@@ -37,13 +53,17 @@ const decodeArguments = Schema.decodeUnknownOption(
     Schema.Literal("org"),
     Schema.String,
     Schema.Literal("on"),
-    Schema.Literal("static-site-host.site"),
+    Schema.Literals(["static-site-host.site", "domain-host.zone", "domain-host.record"]),
     Schema.String,
     Schema.Literal("--input"),
     Schema.String,
   ]),
 );
 const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const decodeIdInput = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String }));
+const decodeSiteUpdate = Schema.decodeUnknownSync(
+  Schema.Struct({ id: Schema.String, changes: Schema.Struct({ domain: Schema.OptionFromNullOr(Schema.String) }) }),
+);
 const decodeStage = Schema.decodeUnknownSync(
   Schema.Struct({ id: Schema.String, files: Schema.Array(Schema.Struct({ path: Schema.String, contentBase64: Schema.String })) }),
 );
@@ -53,11 +73,35 @@ const decodePublish = Schema.decodeUnknownSync(
 const decodePublishPreview = Schema.decodeUnknownSync(
   Schema.Struct({ id: Schema.String, branch: Schema.String, files: Schema.Array(Blob), message: Schema.String }),
 );
+const decodeRecordList = Schema.decodeUnknownSync(Schema.Struct({ parent: Schema.Struct({ zone: Schema.String }) }));
+const decodeRecordCreate = Schema.decodeUnknownSync(
+  Schema.Struct({ spec: Schema.Struct({ zone: Schema.String, name: Schema.String, type: Schema.String, value: Schema.String }) }),
+);
+const decodeRecordUpdate = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String, changes: Schema.Struct({ value: Schema.String }) }));
 const encodeFound = Schema.encodeSync(
   Schema.Struct({ status: Schema.Literal("found"), headSha: Schema.OptionFromNullOr(Schema.String), files: Schema.Array(Blob) }),
 );
+const encodeSiteResource = Schema.encodeSync(
+  Schema.Struct({
+    id: Schema.String,
+    url: Schema.String,
+    domain: Schema.OptionFromNullOr(Schema.String),
+    revision: Schema.OptionFromNullOr(Schema.String),
+  }),
+);
+const encodeDnsRecord = Schema.encodeSync(FakeDnsRecord);
 
 const gitBlobSha = (bytes: Uint8Array): string => createHash("sha1").update(`blob ${bytes.byteLength}\0`).update(bytes).digest("hex");
+
+const siteResource = (id: string, state: FakeJiveState) => {
+  const project = id.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  return encodeSiteResource({
+    id: id.toLowerCase(),
+    url: Option.match(state.domain, { onNone: () => `https://${project}.pages.dev`, onSome: (domain) => `https://${domain}` }),
+    domain: state.domain,
+    revision: state.headSha,
+  });
+};
 
 function main(): number {
   const stateFile = Option.getOrThrow(Option.fromUndefinedOr(process.env["FAKE_JIVE_STATE"]));
@@ -68,7 +112,7 @@ function main(): number {
     process.stderr.write(`fake jive: unexpected arguments ${JSON.stringify(args)}\n`);
     return 2;
   }
-  const [, , , , action, , inputSource] = maybeArguments.value;
+  const [, , , resource, action, , inputSource] = maybeArguments.value;
   const input = decodeJson(readFileSync(inputSource.replace(/^@/, ""), "utf8"));
   const save = (next: FakeJiveState) => writeFileSync(stateFile, encodeState({ ...next, calls: [...state.calls, { args, input }] }));
   const refuse = (reason: string) => {
@@ -81,9 +125,65 @@ function main(): number {
     process.stdout.write(`${JSON.stringify(value)}\n`);
     return 0;
   };
-  const maybeRefusal = Record.get(state.refusals, action);
+  const maybeInputId = Schema.decodeUnknownOption(Schema.Struct({ id: Schema.String }))(input);
+  const maybeRefusal = Option.orElse(
+    Option.flatMap(maybeInputId, ({ id }) => Record.get(state.refusals, `${resource}:${action}:${id}`)),
+    () => Option.orElse(Record.get(state.refusals, `${resource}:${action}`), () => Record.get(state.refusals, action)),
+  );
   if (Option.isSome(maybeRefusal)) return refuse(maybeRefusal.value);
+
+  if (resource === "domain-host.zone") {
+    if (action !== "get") return refuse(`fake jive: no action ${resource} ${action}`);
+    const { id } = decodeIdInput(input);
+    const maybeZone = Arr.findFirst(state.zones, (zone) => zone.name.toLowerCase() === id.toLowerCase());
+    return Option.match(maybeZone, {
+      onNone: () => answer({ status: "missing" }),
+      onSome: (zone) => answer({ status: "found", resource: zone }),
+    });
+  }
+
+  if (resource === "domain-host.record") {
+    switch (action) {
+      case "list": {
+        const { parent } = decodeRecordList(input);
+        const matching = state.records.filter((record) => record.zone.toLowerCase() === parent.zone.toLowerCase()).map((record) => encodeDnsRecord(record));
+        return answer({ status: "listed", resources: matching });
+      }
+      case "create": {
+        const { spec } = decodeRecordCreate(input);
+        const created: (typeof FakeDnsRecord)["Type"] = {
+          id: `${spec.zone}/rec-${state.records.length + 1}`,
+          zone: spec.zone,
+          name: spec.name,
+          type: spec.type.toUpperCase(),
+          value: spec.value,
+          ttlSeconds: Option.none(),
+        };
+        return answer({ status: "ready", resource: encodeDnsRecord(created) }, { ...state, records: [...state.records, created] });
+      }
+      case "update": {
+        const { id, changes } = decodeRecordUpdate(input);
+        const maybeExisting = Arr.findFirst(state.records, (record) => record.id === id);
+        if (Option.isNone(maybeExisting)) return answer({ status: "missing" });
+        const updated: (typeof FakeDnsRecord)["Type"] = { ...maybeExisting.value, value: changes.value };
+        const records = state.records.map((record) => (record.id === id ? updated : record));
+        return answer({ status: "ready", resource: encodeDnsRecord(updated) }, { ...state, records });
+      }
+      default:
+        return refuse(`fake jive: no action ${resource} ${action}`);
+    }
+  }
+
   switch (action) {
+    case "get": {
+      const { id } = decodeIdInput(input);
+      return answer({ status: "found", resource: siteResource(id, state) });
+    }
+    case "update": {
+      const { id, changes } = decodeSiteUpdate(input);
+      const next = { ...state, domain: changes.domain };
+      return answer({ status: "ready", resource: siteResource(id, next) }, next);
+    }
     case "publishedFiles":
       return answer(encodeFound({ status: "found", headSha: state.headSha, files: state.files }));
     case "stageFiles": {

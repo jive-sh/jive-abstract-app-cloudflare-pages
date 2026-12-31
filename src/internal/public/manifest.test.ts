@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { siteAuditPhase } from "../commands/cicd/audit";
 import { computeBuildPlan } from "../commands/cicd/build-plan";
-import { validateAppCloudflarePagesManifest } from "../modules/package/impl";
+import { validateAppCloudflarePagesManifestIn } from "../modules/package/impl";
 import { AppCloudflarePagesSchema, PackageJsonSchema, crossFieldErrors, previewsEnabled, resolvedSiteDeployTarget, siteDeployTarget } from "./manifest";
 
 function legacyManifestWith(overrides: { readonly cicd: object; readonly site: object }) {
@@ -33,7 +33,7 @@ function legacyManifestWith(overrides: { readonly cicd: object; readonly site: o
         requiredSecrets: [],
         ...overrides.cicd,
       },
-      "app-cloudflare-pages": { buildScript: "build", outputDir: "dist", domain: "docs.jive.sh", previews: true, ...overrides.site },
+      "app-cloudflare-pages": { domain: "docs.jive.sh", previews: true, ...overrides.site },
     },
   };
 }
@@ -54,7 +54,7 @@ function planManifestWith(site: object = {}) {
       build: "astro build",
     },
     jive: {
-      "app-cloudflare-pages": { buildScript: "build", outputDir: "dist", domain: "docs.jive.sh", previews: true, ...site },
+      "app-cloudflare-pages": { domain: "docs.jive.sh", previews: true, ...site },
     },
   };
 }
@@ -62,7 +62,6 @@ function planManifestWith(site: object = {}) {
 const decode = Schema.decodeUnknownSync(PackageJsonSchema);
 const manifest = legacyManifestWith({ cicd: {}, site: {} });
 const withCicd = (cicd: object) => legacyManifestWith({ cicd, site: {} });
-const withSite = (site: object) => legacyManifestWith({ cicd: {}, site });
 const deploy = (branches: object, previews = true) => ({ deploy: { verb: "Deploy to", branches, previews, sequentially: true } });
 
 describe("schema", () => {
@@ -70,8 +69,6 @@ describe("schema", () => {
     const decoded = decode(planManifestWith());
     expect(decoded.jive.cicd).toEqual(Option.none());
     expect(decoded.jive["app-cloudflare-pages"]).toEqual({
-      buildScript: "build",
-      outputDir: "dist",
       domain: Option.some("docs.jive.sh"),
       previews: true,
     });
@@ -90,15 +87,11 @@ describe("schema", () => {
   test("decodes a valid legacy manifest, the domain as an Option", () => {
     const decoded = decode(manifest);
     expect(decoded.jive["app-cloudflare-pages"]).toEqual({
-      buildScript: "build",
-      outputDir: "dist",
       domain: Option.some("docs.jive.sh"),
       previews: true,
     });
-    const withoutDomain = Schema.decodeUnknownSync(Schema.fromJsonString(AppCloudflarePagesSchema))(
-      '{"buildScript":"build","outputDir":"dist","domain":null,"previews":false}',
-    );
-    expect(withoutDomain).toEqual({ buildScript: "build", outputDir: "dist", domain: Option.none(), previews: false });
+    const withoutDomain = Schema.decodeUnknownSync(Schema.fromJsonString(AppCloudflarePagesSchema))('{"domain":null,"previews":false}');
+    expect(withoutDomain).toEqual({ domain: Option.none(), previews: false });
   });
 
   test.each([{ domain: "https://docs.jive.sh" }, { domain: "Docs.Jive.sh" }, { domain: "docs.jive.sh/" }, { domain: "localhost" }])(
@@ -108,31 +101,24 @@ describe("schema", () => {
     },
   );
 
-  test.each([
-    { outputDir: "/var/www", reason: "must be relative to the package" },
-    { outputDir: ".", reason: "is the package itself" },
-    { outputDir: "./", reason: "is the package itself" },
-    { outputDir: "../site", reason: "must stay inside the package" },
-  ])("rejects the outputDir $outputDir", ({ outputDir, reason }) => {
-    expect(() => decode(planManifestWith({ outputDir }))).toThrow(reason);
-  });
-
-  test("the JSON Schema describes domain, previews, and requires all app-cloudflare-pages fields", () => {
+  test("the JSON Schema requires only domain and previews and restricts propertyNames to allowed keys", () => {
     const rendered = renderPackageSchema(PackageJsonSchema);
     expect(rendered).toContain("The site's custom production domain");
     expect(rendered).toContain('"type": "null"');
     expect(rendered).toContain('"previews"');
+    expect(rendered).not.toContain('"buildScript"');
+    expect(rendered).not.toContain('"outputDir"');
     const SchemaInspector = Schema.Struct({
       $schema: Schema.String,
       properties: Schema.Struct({
         jive: Schema.Struct({
           required: Schema.Array(Schema.String),
+          propertyNames: Schema.Struct({ enum: Schema.Array(Schema.String) }),
           properties: Schema.Struct({
             "app-cloudflare-pages": Schema.Struct({
               required: Schema.Array(Schema.String),
+              propertyNames: Schema.Struct({ enum: Schema.Array(Schema.String) }),
               properties: Schema.Struct({
-                buildScript: Schema.Struct({ type: Schema.String }),
-                outputDir: Schema.Struct({ type: Schema.String }),
                 domain: Schema.Struct({ description: Schema.String }),
                 previews: Schema.Struct({ type: Schema.String, description: Schema.String }),
               }),
@@ -144,7 +130,9 @@ describe("schema", () => {
     const parsed = Schema.decodeUnknownSync(Schema.fromJsonString(SchemaInspector))(rendered);
     expect(parsed.$schema).toBe("http://json-schema.org/draft-07/schema#");
     expect(parsed.properties.jive.required).toEqual(["app-cloudflare-pages"]);
-    expect(parsed.properties.jive.properties["app-cloudflare-pages"].required).toEqual(["buildScript", "outputDir", "domain", "previews"]);
+    expect(parsed.properties.jive.propertyNames).toEqual({ enum: ["cicd", "app-cloudflare-pages"] });
+    expect(parsed.properties.jive.properties["app-cloudflare-pages"].required).toEqual(["domain", "previews"]);
+    expect(parsed.properties.jive.properties["app-cloudflare-pages"].propertyNames).toEqual({ enum: ["domain", "previews"] });
     expect(parsed.properties.jive.properties["app-cloudflare-pages"].properties.previews.type).toBe("boolean");
   });
 
@@ -178,14 +166,14 @@ describe("buildPackageManifest, auditPackageManifest, computeBuildPlan, and site
     expect(siteAuditPhase.trigger._tag).toBe("Always");
   });
 
-  test("buildPackageManifest generates package.schema.json and auditPackageManifest validates schema and cross-field rules", async () => {
+  test("buildPackageManifest generates package.schema.json and auditPackageManifest validates strict keys and cross-field rules", async () => {
     const dir = mkdtempSync(join(scratch, "site-"));
     const packageJsonPath = join(dir, "package.json");
     const schemaPath = join(dir, PACKAGE_SCHEMA_FILE);
     const validRaw = planManifestWith();
     writeFileSync(packageJsonPath, `${JSON.stringify(validRaw, JSON.parse("null"), 2)}\n`);
     const manifestInput = { rootDir: dir, schema: PackageJsonSchema, maybeJsonSchema: Option.none() };
-    const validate = validateAppCloudflarePagesManifest;
+    const validate = validateAppCloudflarePagesManifestIn(dir);
 
     const built = await runFs(buildPackageManifest(manifestInput, validate));
     expect(built._tag).toBe("Success");
@@ -210,10 +198,18 @@ describe("buildPackageManifest, auditPackageManifest, computeBuildPlan, and site
     expect(wrongRef._tag).toBe("Failure");
     if (wrongRef._tag === "Failure") expect(wrongRef.failure).toContain(`must declare "$schema": "${PACKAGE_SCHEMA_REF}"`);
 
-    writeFileSync(packageJsonPath, `${JSON.stringify(planManifestWith({ buildScript: "missing-script" }), JSON.parse("null"), 2)}\n`);
-    const crossField = await runFs(auditPackageManifest(manifestInput, validate));
-    expect(crossField._tag).toBe("Failure");
-    if (crossField._tag === "Failure") expect(crossField.failure).toContain("is not a script in package.json");
+    for (const extra of [{ buildScript: "build" }, { outputDir: "dist" }, { unknownKey: true }]) {
+      writeFileSync(packageJsonPath, `${JSON.stringify(planManifestWith(extra), JSON.parse("null"), 2)}\n`);
+      const rejected = await runFs(auditPackageManifest(manifestInput, validate));
+      expect(rejected._tag).toBe("Failure");
+      if (rejected._tag === "Failure") expect(rejected.failure).toContain("package.json does not match the abstract's schema");
+    }
+
+    const withoutBuild = { ...validRaw, scripts: Record.remove(validRaw.scripts, "build") };
+    writeFileSync(packageJsonPath, `${JSON.stringify(withoutBuild, JSON.parse("null"), 2)}\n`);
+    const missingBuild = await runFs(auditPackageManifest(manifestInput, validate));
+    expect(missingBuild._tag).toBe("Failure");
+    if (missingBuild._tag === "Failure") expect(missingBuild.failure).toContain('package.json scripts must define "build"');
   });
 });
 
@@ -244,15 +240,10 @@ describe("crossFieldErrors", () => {
     expect(crossFieldErrors(decode(withCicd(cicd)))).toEqual([expect.stringContaining(error)]);
   });
 
-  test("refuses a buildScript that is missing or is a hook in both plan and legacy manifests", () => {
-    expect(crossFieldErrors(decode(withSite({ buildScript: "compile" })))).toEqual([
-      expect.stringContaining('"compile", which is not a script in package.json'),
-    ]);
-    expect(crossFieldErrors(decode(withSite({ buildScript: "jive:cicd:build" })))).toEqual([expect.stringContaining("a hook script")]);
-    expect(crossFieldErrors(decode(planManifestWith({ buildScript: "compile" })))).toEqual([
-      expect.stringContaining('"compile", which is not a script in package.json'),
-    ]);
-    expect(crossFieldErrors(decode(planManifestWith({ buildScript: "jive:cicd:build:plan" })))).toEqual([expect.stringContaining("a hook script")]);
+  test("refuses a manifest whose scripts omit build", () => {
+    const raw = planManifestWith();
+    const decoded = decode({ ...raw, scripts: Record.remove(raw.scripts, "build") });
+    expect(crossFieldErrors(decoded)).toEqual([expect.stringContaining('package.json scripts must define "build"')]);
   });
 
   test("allows a legacy package that never deploys production", () => {

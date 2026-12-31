@@ -2,7 +2,7 @@ import { Effect, Option, Schema, SchemaIssue, pipe } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
 import { gitBlobSha } from "../../common/git-blob";
 import { appCloudflarePagesModules } from "../index";
-import type { IStaticSiteHost, SiteAddress, SiteBlob, SitePreview, SitePublication } from "./interface";
+import type { IStaticSiteHost, SiteAddress, SiteBlob, SiteInfo, SitePreview, SitePublication } from "./interface";
 
 /** The resource every action here is on, as `jive org <organization> on` names it. */
 export const SITE_RESOURCE = "static-site-host.site";
@@ -11,6 +11,14 @@ const formatIssue = SchemaIssue.makeFormatterDefault();
 
 const Blob = Schema.Struct({ path: Schema.String, sha: Schema.String });
 const Missing = Schema.Struct({ status: Schema.Literal("missing") });
+const SiteResourceWire = Schema.Struct({
+  id: Schema.String,
+  url: Schema.String,
+  domain: Schema.OptionFromNullOr(Schema.String),
+  revision: Schema.OptionFromNullOr(Schema.String),
+});
+const SiteFound = Schema.Union([Schema.Struct({ status: Schema.Literal("found"), resource: SiteResourceWire }), Missing]);
+const SiteReady = Schema.Union([Schema.Struct({ status: Schema.Literal("ready"), resource: SiteResourceWire }), Missing]);
 const PublishedFiles = Schema.Union([
   Schema.Struct({ status: Schema.Literal("found"), headSha: Schema.OptionFromNullOr(Schema.String), files: Schema.Array(Blob) }),
   Missing,
@@ -27,6 +35,13 @@ const Publication = Schema.Union([
 /** `expectedHeadSha` as the connector takes it: null for a site with nothing published. */
 const encodeExpectedHead = Schema.encodeSync(Schema.Struct({ expectedHeadSha: Schema.OptionFromNullOr(Schema.String) }));
 
+const toSiteInfo = (resource: Schema.Schema.Type<typeof SiteResourceWire>): SiteInfo => ({
+  id: resource.id,
+  url: resource.url,
+  maybeDomain: resource.domain,
+  maybeRevision: resource.revision,
+});
+
 const missingSite = ({ organization, site }: SiteAddress): string =>
   `${organization}'s static site host has no site ${site}: Cloudflare Pages isn't set up on it. The organization's deploy sets it up (sites.setup) for each site it declares`;
 
@@ -36,6 +51,36 @@ export class StaticSiteHostImpl
   extends implementing(appCloudflarePagesModules.StaticSiteHost).uses(appCloudflarePagesModules.JiveCli)
   implements IStaticSiteHost
 {
+  *get(site: SiteAddress): EffectGen<SiteInfo, string> {
+    const answer = yield* this.act({ site, action: "get", input: {}, schema: SiteFound });
+    if (answer.status === "missing") return yield* Effect.fail(missingSite(site));
+    return toSiteInfo(answer.resource);
+  }
+
+  *setDomain(site: SiteAddress, domain: string): EffectGen<SiteInfo, string> {
+    const jiveCli = this.dependencies.JiveCli;
+    const raw = yield* pipe(
+      Effect.gen(function* () {
+        return yield* jiveCli.on({
+          organization: site.organization,
+          resource: SITE_RESOURCE,
+          action: "update",
+          input: { id: site.site, changes: { domain } },
+        });
+      }),
+      Effect.mapError(
+        (error) =>
+          `Cannot attach custom domain "${domain}" on ${site.site} (${SITE_RESOURCE} update requires the "administer" permission on "${site.site}"): ${error}`,
+      ),
+    );
+    const answer = yield* pipe(
+      Schema.decodeUnknownEffect(SiteReady)(raw),
+      Effect.mapError((e) => `${SITE_RESOURCE} update answered in a shape this abstract doesn't read: ${formatIssue(e.issue)}`),
+    );
+    if (answer.status === "missing") return yield* Effect.fail(missingSite(site));
+    return toSiteInfo(answer.resource);
+  }
+
   *publishedFiles(site: SiteAddress): EffectGen<{ readonly maybeHead: Option.Option<string>; readonly files: ReadonlyArray<SiteBlob> }, string> {
     const answer = yield* this.act({ site, action: "publishedFiles", input: {}, schema: PublishedFiles });
     if (answer.status === "missing") return yield* Effect.fail(missingSite(site));

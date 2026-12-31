@@ -1,10 +1,11 @@
-import { Array as Arr, Duration, Effect, Option } from "effect";
+import { Array as Arr, Duration, Effect, Option, Result } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
-import { PREVIEW_ENVIRONMENT, isEnvironment } from "jive-abstract-library";
+import { PREVIEW_ENVIRONMENT, isEnvironment, type PipelineContext } from "jive-abstract-library";
 import { siteFileLimits } from "jive-resource-provider-static-site-host";
-import { ABSTRACT_KEY, previewsEnabled, resolvedSiteDeployTarget, type AppCloudflarePagesConfig } from "../../public/manifest";
-import { previewBranchName } from "../../public/site-url";
+import { ABSTRACT_KEY, SITE_OUTPUT_DIR, previewsEnabled, resolvedSiteDeployTarget } from "../../public/manifest";
+import { cloudflarePagesProjectName, previewBranchName } from "../../public/site-url";
 import { appCloudflarePagesModules } from "../index";
+import type { DnsZone } from "../domain-host/interface";
 import type { BuiltFile } from "../site/interface";
 import type { SiteAddress, SitePublication } from "../static-site-host/interface";
 import type { DeployInput, IDeployer } from "./interface";
@@ -12,6 +13,36 @@ import type { DeployInput, IDeployer } from "./interface";
 /** How often the deploy asks whether Cloudflare Pages serves the deployed revision, and how long it waits in all. */
 export const BUILD_POLL_INTERVAL = Duration.seconds(5);
 export const BUILD_TIMEOUT = Duration.minutes(10);
+
+/** Normalizes a DNS hostname for case-insensitive comparison without trailing dots. */
+export function normalizeDnsName(name: string): string {
+  return name.trim().toLowerCase().replace(/\.+$/, "");
+}
+
+/** Resolves a DNS record name inside `zone` (`@`, relative label, or FQDN) to its normalized FQDN. */
+export function canonicalDnsNameInZone(name: string, zone: string): string {
+  const normalizedZone = normalizeDnsName(zone);
+  const normalizedName = normalizeDnsName(name);
+  if (normalizedName === "" || normalizedName === "@" || normalizedName === normalizedZone) return normalizedZone;
+  if (normalizedName.endsWith(`.${normalizedZone}`)) return normalizedName;
+  return `${normalizedName}.${normalizedZone}`;
+}
+
+/**
+ * Candidate DNS zone names for `domain`, ordered most-specific first (e.g. `"docs.jive.sh"` -> `["docs.jive.sh", "jive.sh"]`),
+ * stopping at 2-label parent zones. Walking suffixes via `domain-host.zone get` lets deploy jobs hold a least-privilege
+ * grant scoped strictly to the target zone rather than a wildcard `*` zone-list grant.
+ */
+export function candidateZonesFor(domain: string): ReadonlyArray<string> {
+  const labels = normalizeDnsName(domain)
+    .split(".")
+    .filter((label) => label.length > 0);
+  const candidates: Array<string> = [];
+  for (let start = 0; start <= labels.length - 2; start += 1) {
+    candidates.push(labels.slice(start).join("."));
+  }
+  return candidates;
+}
 
 /**
  * The files to stage, split into calls each within what one staging call carries (`siteFileLimits`), in the
@@ -35,18 +66,18 @@ export function stagingBatches<File extends { readonly size: number }>(files: Re
 }
 
 /** Why the built site can't be deployed within `siteFileLimits`, or none. */
-function limitsProblem(config: AppCloudflarePagesConfig, files: ReadonlyArray<BuiltFile>): Option.Option<string> {
+function limitsProblem(files: ReadonlyArray<BuiltFile>): Option.Option<string> {
   const { mostFiles, mostStagedBytes, longestPath } = siteFileLimits;
-  if (files.length > mostFiles) return Option.some(`${config.outputDir} holds ${files.length} files, more than the ${mostFiles} a site may have`);
+  if (files.length > mostFiles) return Option.some(`${SITE_OUTPUT_DIR} holds ${files.length} files, more than the ${mostFiles} a site may have`);
   return Option.orElse(
     Option.map(
       Arr.findFirst(files, ({ size }) => size > mostStagedBytes),
-      ({ path, size }) => `${config.outputDir}/${path} is ${size} bytes, larger than the ${mostStagedBytes} a file of a site may be`,
+      ({ path, size }) => `${SITE_OUTPUT_DIR}/${path} is ${size} bytes, larger than the ${mostStagedBytes} a file of a site may be`,
     ),
     () =>
       Option.map(
         Arr.findFirst(files, ({ path }) => path.length > longestPath),
-        ({ path }) => `${config.outputDir}/${path.slice(0, 100)}… has a path longer than the ${longestPath} characters a file of a site may have`,
+        ({ path }) => `${SITE_OUTPUT_DIR}/${path.slice(0, 100)}… has a path longer than the ${longestPath} characters a file of a site may have`,
       ),
   );
 }
@@ -56,6 +87,7 @@ export class DeployerImpl
     appCloudflarePagesModules.Package,
     appCloudflarePagesModules.Site,
     appCloudflarePagesModules.StaticSiteHost,
+    appCloudflarePagesModules.DomainHost,
   )
   implements IDeployer
 {
@@ -77,10 +109,10 @@ export class DeployerImpl
           `Preview deploy refused: preview branch "${branch}" matches the production branch "${Option.getOrThrow(maybeTarget).branch}"`,
         );
       }
-      const built = yield* this.prepareSite(config);
+      const built = yield* this.prepareSite();
       const site = this.siteAddress(context);
       const toStage = Arr.dedupeWith(built, (left, right) => left.sha === right.sha);
-      yield* this.stageAll({ site, config, toStage, totalFiles: built.length, label: `preview (${branch})`, mode: "preview" });
+      yield* this.stageAll({ site, toStage, totalFiles: built.length, label: `preview (${branch})`, mode: "preview" });
 
       const preview = yield* StaticSiteHost.publishPreview(site, {
         branch,
@@ -105,7 +137,7 @@ export class DeployerImpl
       );
     }
 
-    const built = yield* this.prepareSite(config);
+    const built = yield* this.prepareSite();
     const site = this.siteAddress(context);
     yield* Effect.log(`Reading what ${site.site} serves, through ${site.organization}'s static site host`);
     const served = yield* StaticSiteHost.publishedFiles(site);
@@ -114,7 +146,7 @@ export class DeployerImpl
       built.filter(({ sha }) => !known.has(sha)),
       (left, right) => left.sha === right.sha,
     );
-    yield* this.stageAll({ site, config, toStage, totalFiles: built.length, label: site.site, mode: "production" });
+    yield* this.stageAll({ site, toStage, totalFiles: built.length, label: site.site, mode: "production" });
 
     const revision = yield* StaticSiteHost.publish(site, {
       files: built.map(({ path, sha }) => ({ path, sha })),
@@ -125,6 +157,103 @@ export class DeployerImpl
     const publication = yield* this.awaitPublication({ site, revision, mode: "production" });
     if (publication.status === "failed") return yield* Effect.fail(`Cloudflare Pages could not build ${revision}: ${publication.reason}`);
     yield* Effect.log(`Cloudflare Pages serves ${revision}`);
+
+    if (Option.isSome(config.domain)) {
+      yield* this.reconcileCustomDomain({ site, repository: context.repository, domain: config.domain.value });
+    }
+  }
+
+  /**
+   * Idempotently attaches `domain` on Cloudflare Pages (`static-site-host.site`) and reconciles the DNS `CNAME` record
+   * (`<domain> -> <project>.pages.dev`) via `domain-host`. Fails hard if either step cannot complete.
+   */
+  private *reconcileCustomDomain(input: {
+    readonly site: SiteAddress;
+    readonly repository: PipelineContext["repository"];
+    readonly domain: string;
+  }): EffectGen<void, string> {
+    const { StaticSiteHost, DomainHost } = this.dependencies;
+    const { site, repository, domain } = input;
+    const normalizedDomain = normalizeDnsName(domain);
+    const targetHost = `${cloudflarePagesProjectName(repository)}.pages.dev`;
+
+    const currentSite = yield* StaticSiteHost.get(site);
+    if (Option.exists(currentSite.maybeDomain, (attached) => normalizeDnsName(attached) === normalizedDomain)) {
+      yield* Effect.log(`Custom domain ${domain} is already attached to ${site.site} on Cloudflare Pages`);
+    } else {
+      yield* Effect.log(`Attaching custom domain ${domain} to ${site.site} on Cloudflare Pages`);
+      yield* StaticSiteHost.setDomain(site, domain);
+      yield* Effect.log(`Attached custom domain ${domain} to ${site.site} on Cloudflare Pages`);
+    }
+
+    const zone = yield* this.resolveZone(site.organization, domain);
+    const records = yield* DomainHost.listRecords(site.organization, zone.name);
+    const atDomain = records.filter((record) => canonicalDnsNameInZone(record.name, zone.name) === normalizedDomain);
+    const cnames = atDomain.filter((record) => record.type.toUpperCase() === "CNAME");
+    if (cnames.length > 1) {
+      return yield* Effect.fail(
+        `Multiple CNAME records exist for "${domain}" in zone "${zone.name}" (${cnames.map(({ value }) => value).join(", ")}); remove duplicate records before deploying`,
+      );
+    }
+    const maybeExistingCname = Arr.head(cnames);
+    if (Option.isSome(maybeExistingCname)) {
+      const existing = maybeExistingCname.value;
+      if (normalizeDnsName(existing.value) === normalizeDnsName(targetHost)) {
+        yield* Effect.log(`DNS CNAME ${domain} -> ${targetHost} is already configured in zone ${zone.name}`);
+        return;
+      }
+      yield* Effect.log(`Updating DNS CNAME ${domain} in zone ${zone.name} from ${existing.value} to ${targetHost}`);
+      yield* DomainHost.updateRecord(site.organization, { id: existing.id, value: targetHost });
+      yield* Effect.log(`Updated DNS CNAME ${domain} -> ${targetHost} in zone ${zone.name}`);
+      return;
+    }
+
+    const conflictingAddresses = atDomain.filter((record) => {
+      const upper = record.type.toUpperCase();
+      return upper === "A" || upper === "AAAA";
+    });
+    if (conflictingAddresses.length > 0) {
+      const described = conflictingAddresses.map(({ type, value }) => `${type} (${value})`).join(", ");
+      const plural = conflictingAddresses.length > 1;
+      return yield* Effect.fail(
+        `Cannot create DNS CNAME ${domain} -> ${targetHost} in zone "${zone.name}": conflicting ${described} record${plural ? "s" : ""} already exist${plural ? "" : "s"} at "${domain}". Remove the conflicting record${plural ? "s" : ""} through the product that owns ${plural ? "them" : "it"} first.`,
+      );
+    }
+
+    yield* Effect.log(`Creating DNS CNAME ${domain} -> ${targetHost} in zone ${zone.name}`);
+    yield* DomainHost.createRecord(site.organization, { zone: zone.name, name: domain, type: "CNAME", value: targetHost });
+    yield* Effect.log(`Created DNS CNAME ${domain} -> ${targetHost} in zone ${zone.name}`);
+  }
+
+  /**
+   * Walks domain suffixes most-specific first via `domain-host.zone get` so a least-privilege grant on the owning zone
+   * (e.g. `jive.sh`) succeeds even when narrower sub-zone probes (e.g. `docs.jive.sh`) are refused or missing. Fails
+   * hard with the collected refusal(s) when no candidate zone resolves.
+   */
+  private *resolveZone(organization: string, domain: string): EffectGen<DnsZone, string> {
+    const { DomainHost } = this.dependencies;
+    const candidates = candidateZonesFor(domain);
+    const refusals: Array<string> = [];
+    for (const candidate of candidates) {
+      const attempt = yield* Effect.result(
+        Effect.gen(function* () {
+          return yield* DomainHost.getZone(organization, candidate);
+        }),
+      );
+      if (Result.isFailure(attempt)) {
+        refusals.push(attempt.failure);
+        continue;
+      }
+      if (Option.isSome(attempt.success)) return attempt.success.value;
+    }
+    if (refusals.length > 0) {
+      return yield* Effect.fail(
+        `Cannot resolve DNS zone for "${domain}" in ${organization}'s domain-host (checked ${candidates.join(", ")}): ${refusals.join("; ")}`,
+      );
+    }
+    return yield* Effect.fail(
+      `No DNS zone matching "${domain}" was found in ${organization}'s domain-host (checked ${candidates.join(", ")}). Ensure the zone exists in ${organization}'s domain-host connector and is within its reach.`,
+    );
   }
 
   private siteAddress(context: DeployInput["context"]): SiteAddress {
@@ -132,18 +261,17 @@ export class DeployerImpl
     return { organization: owner.toLowerCase(), site: `${owner}/${name}` };
   }
 
-  private *prepareSite(config: AppCloudflarePagesConfig): EffectGen<ReadonlyArray<BuiltFile>, string> {
+  private *prepareSite(): EffectGen<ReadonlyArray<BuiltFile>, string> {
     const { Site } = this.dependencies;
-    yield* Site.check(config);
-    const built = yield* Site.blobs(config);
-    const maybeProblem = limitsProblem(config, built);
+    yield* Site.check();
+    const built = yield* Site.blobs();
+    const maybeProblem = limitsProblem(built);
     if (Option.isSome(maybeProblem)) return yield* Effect.fail(maybeProblem.value);
     return built;
   }
 
   private *stageAll(input: {
     readonly site: SiteAddress;
-    readonly config: AppCloudflarePagesConfig;
     readonly toStage: ReadonlyArray<BuiltFile>;
     readonly totalFiles: number;
     readonly label: string;
@@ -152,11 +280,11 @@ export class DeployerImpl
     const { Site, StaticSiteHost } = this.dependencies;
     const batches = stagingBatches(input.toStage);
     yield* Effect.log(
-      `${input.toStage.length} of ${input.totalFiles} files in ${input.config.outputDir} to stage for ${input.label}${batches.length > 0 ? ` in ${batches.length} call${batches.length === 1 ? "" : "s"}` : ""}`,
+      `${input.toStage.length} of ${input.totalFiles} files in ${SITE_OUTPUT_DIR} to stage for ${input.label}${batches.length > 0 ? ` in ${batches.length} call${batches.length === 1 ? "" : "s"}` : ""}`,
     );
     for (const [index, batch] of batches.entries()) {
       const files: Array<{ readonly path: string; readonly bytes: Uint8Array }> = [];
-      for (const { path } of batch) files.push({ path, bytes: yield* Site.contents(input.config, path) });
+      for (const { path } of batch) files.push({ path, bytes: yield* Site.contents(path) });
       if (input.mode === "preview") {
         yield* StaticSiteHost.stagePreviewFiles(input.site, files);
       } else {

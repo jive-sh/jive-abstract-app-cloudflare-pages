@@ -42,6 +42,31 @@ function host<A>(answers: ReadonlyArray<unknown>, use: (host: IStaticSiteHost) =
   );
 }
 
+function refusingHost<A>(reason: string, use: (host: IStaticSiteHost) => EffectGen<A, string>) {
+  const asked: Array<OrganizationAction> = [];
+  const layer = pipe(
+    StaticSiteHostImpl.Layer,
+    Layer.provide(
+      JiveCliImpl.mockLayer({
+        *on(action: OrganizationAction): EffectGen<unknown, string> {
+          asked.push(action);
+          return yield* Effect.fail(reason);
+        },
+      }),
+    ),
+  );
+  return pipe(
+    Effect.result(
+      effunct(function* (): EffectGen<A, string, AppCloudflarePagesModules.StaticSiteHost> {
+        return yield* use(yield* appCloudflarePagesModules.StaticSiteHost);
+      })(),
+    ),
+    Effect.provide(layer),
+    Effect.map((result) => ({ result, asked })),
+    Effect.runPromise,
+  );
+}
+
 const on = (action: string, input: object): OrganizationAction => ({
   organization: "jive-sh",
   resource: SITE_RESOURCE,
@@ -51,6 +76,51 @@ const on = (action: string, input: object): OrganizationAction => ({
 const MISSING = expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("jive-sh's static site host has no site jive-sh/docs") });
 
 describe("production operations", () => {
+  test("get reads site metadata including custom domain, decoding null domain/revision as Option.none()", async () => {
+    const attachedResource = { id: "jive-sh/docs", url: "https://docs.jive.sh", domain: "docs.jive.sh", revision: "rev-1" };
+    const attached = await host([{ status: "found", resource: attachedResource }], (sites) => sites.get(site));
+    expect(attached.result).toEqual(
+      expect.objectContaining({
+        _tag: "Success",
+        success: { id: "jive-sh/docs", url: "https://docs.jive.sh", maybeDomain: Option.some("docs.jive.sh"), maybeRevision: Option.some("rev-1") },
+      }),
+    );
+    expect(attached.asked).toEqual([on("get", {})]);
+
+    const bareResource = { id: "jive-sh/docs", url: "https://jive-sh-docs.pages.dev", domain: JSON.parse("null"), revision: JSON.parse("null") };
+    const bare = await host([{ status: "found", resource: bareResource }], (sites) => sites.get(site));
+    expect(bare.result).toEqual(
+      expect.objectContaining({
+        _tag: "Success",
+        success: { id: "jive-sh/docs", url: "https://jive-sh-docs.pages.dev", maybeDomain: Option.none(), maybeRevision: Option.none() },
+      }),
+    );
+    expect((await host([{ status: "missing" }], (sites) => sites.get(site))).result).toEqual(MISSING);
+  });
+
+  test("setDomain updates the custom domain via static-site-host.site update and surfaces administer refusals clearly", async () => {
+    const updatedResource = { id: "jive-sh/docs", url: "https://docs.jive.sh", domain: "docs.jive.sh", revision: "rev-1" };
+    const updated = await host([{ status: "ready", resource: updatedResource }], (sites) => sites.setDomain(site, "docs.jive.sh"));
+    expect(updated.result).toEqual(
+      expect.objectContaining({
+        _tag: "Success",
+        success: { id: "jive-sh/docs", url: "https://docs.jive.sh", maybeDomain: Option.some("docs.jive.sh"), maybeRevision: Option.some("rev-1") },
+      }),
+    );
+    expect(updated.asked).toEqual([on("update", { changes: { domain: "docs.jive.sh" } })]);
+    expect((await host([{ status: "missing" }], (sites) => sites.setDomain(site, "docs.jive.sh"))).result).toEqual(MISSING);
+
+    const refused = await refusingHost('repository:1444982662 has no grant of "administer" on the site "jive-sh/docs"', (sites) =>
+      sites.setDomain(site, "docs.jive.sh"),
+    );
+    expect(refused.result).toEqual(
+      expect.objectContaining({
+        _tag: "Failure",
+        failure: expect.stringContaining('static-site-host.site update requires the "administer" permission on "jive-sh/docs"'),
+      }),
+    );
+  });
+
   test("publishedFiles reads headSha and files, decoding null headSha as Option.none()", async () => {
     const files = [{ path: "index.html", sha: gitBlobSha(index) }];
     const { result, asked } = await host([{ status: "found", headSha: "c".repeat(40), files }], (sites) => sites.publishedFiles(site));

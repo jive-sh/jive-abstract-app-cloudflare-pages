@@ -1,5 +1,6 @@
 import { interfaces } from "effective-modules";
 import type { IDeployer } from "./deployer/interface";
+import type { IDomainHost } from "./domain-host/interface";
 import type { IJiveCli } from "./jive-cli/interface";
 import type { IPackage } from "./package/interface";
 import type { IScaffold } from "./scaffold/interface";
@@ -11,6 +12,7 @@ export enum AppCloudflarePagesModules {
   Site = "Site",
   JiveCli = "JiveCli",
   StaticSiteHost = "StaticSiteHost",
+  DomainHost = "DomainHost",
   Deployer = "Deployer",
   Scaffold = "Scaffold",
 }
@@ -22,6 +24,7 @@ export const appCloudflarePagesModules = interfaces<
     Site: ISite;
     JiveCli: IJiveCli;
     StaticSiteHost: IStaticSiteHost;
+    DomainHost: IDomainHost;
     Deployer: IDeployer;
     Scaffold: IScaffold;
   }

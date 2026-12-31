@@ -1,26 +1,52 @@
-import { Effect, FileSystem, pipe } from "effect";
+import { Effect, FileSystem, Predicate, Schema, SchemaIssue, pipe } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
-import { loadPackageJson } from "jive-abstract-library";
-import { PackageJsonSchema, crossFieldErrors, type PackageJson } from "../../public/manifest";
+import { loadPackageJson, type PackageManifestValidator } from "jive-abstract-library";
+import { resolve } from "node:path";
+import { JiveBlockSchema, PackageJsonSchema, crossFieldErrors, type PackageJson } from "../../public/manifest";
 import { appCloudflarePagesModules } from "../index";
 import type { IPackage } from "./interface";
 
-/** Validates cross-field rules on a decoded `jive-abstract-app-cloudflare-pages` manifest. */
-export function validateAppCloudflarePagesManifest(packageJson: PackageJson): Effect.Effect<void, string> {
-  const errors = crossFieldErrors(packageJson);
-  if (errors.length > 0) {
-    return Effect.fail(`package.json is inconsistent:\n${errors.map((error) => `  - ${error}`).join("\n")}`);
-  }
-  return Effect.void;
+const formatSchemaError = SchemaIssue.makeFormatterDefault();
+
+/**
+ * Validates the decoded `jive-abstract-app-cloudflare-pages` manifest in `rootDir`: rejects unknown keys under `jive`
+ * (including removed `buildScript` / `outputDir` fields) and checks cross-field rules.
+ */
+export function validateAppCloudflarePagesManifestIn(rootDir: string): PackageManifestValidator<PackageJson> {
+  return (packageJson) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const rawText = yield* pipe(
+        fs.readFileString(resolve(rootDir, "package.json")),
+        Effect.mapError((e) => `Cannot read package.json: ${e.message}`),
+      );
+      const rawParsed: unknown = yield* Effect.try({
+        try: (): unknown => JSON.parse(rawText),
+        catch: (e) => `package.json is not valid JSON: ${e instanceof Error ? e.message : String(e)}`,
+      });
+      if (Predicate.isObject(rawParsed) && "jive" in rawParsed) {
+        yield* pipe(
+          Schema.decodeUnknownEffect(JiveBlockSchema, { onExcessProperty: "error" })(rawParsed["jive"]),
+          Effect.catchTag("SchemaError", (e) => Effect.fail(`package.json does not match the abstract's schema:\n${formatSchemaError(e.issue)}`)),
+        );
+      }
+      const errors = crossFieldErrors(packageJson);
+      if (errors.length > 0) {
+        return yield* Effect.fail(`package.json is inconsistent:\n${errors.map((error) => `  - ${error}`).join("\n")}`);
+      }
+    });
+}
+
+/** Validates the decoded `jive-abstract-app-cloudflare-pages` manifest in the current working directory. */
+export function validateAppCloudflarePagesManifest(packageJson: PackageJson): Effect.Effect<void, string, FileSystem.FileSystem> {
+  return validateAppCloudflarePagesManifestIn(".")(packageJson);
 }
 
 export class PackageImpl extends implementing(appCloudflarePagesModules.Package).uses(FileSystem.FileSystem) implements IPackage {
   *load(): EffectGen<PackageJson, string> {
-    const packageJson = yield* pipe(
-      loadPackageJson(PackageJsonSchema),
-      Effect.provideService(FileSystem.FileSystem, this.getDependency(FileSystem.FileSystem)),
-    );
-    yield* validateAppCloudflarePagesManifest(packageJson);
+    const fs = this.getDependency(FileSystem.FileSystem);
+    const packageJson = yield* pipe(loadPackageJson(PackageJsonSchema), Effect.provideService(FileSystem.FileSystem, fs));
+    yield* pipe(validateAppCloudflarePagesManifest(packageJson), Effect.provideService(FileSystem.FileSystem, fs));
     return packageJson;
   }
 }

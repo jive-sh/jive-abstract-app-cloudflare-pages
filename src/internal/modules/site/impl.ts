@@ -4,64 +4,75 @@ import { OSPlatform, SPAWN_PROCESS_DEFAULTS } from "jive-abstract-library";
 import { join, posix } from "node:path";
 import { SITE_INDEX_FILE } from "../../common/constants";
 import { gitBlobSha } from "../../common/git-blob";
-import { ABSTRACT_KEY, type AppCloudflarePagesConfig } from "../../public/manifest";
+import { SITE_BUILD_SCRIPT, SITE_OUTPUT_DIR, type AppCloudflarePagesConfig } from "../../public/manifest";
 import { appCloudflarePagesModules } from "../index";
 import type { BuiltFile, ISite } from "./interface";
 
 export class SiteImpl extends implementing(appCloudflarePagesModules.Site).uses(OSPlatform, FileSystem.FileSystem) implements ISite {
   *build(config: AppCloudflarePagesConfig): EffectGen<void, string> {
-    yield* Effect.log(`Building the site: bun run ${config.buildScript}`);
+    yield* Effect.log(`Building the site: bun run ${SITE_BUILD_SCRIPT}`);
     const { exitCode } = yield* this.dependencies.OSPlatform.spawnProcess({
       ...SPAWN_PROCESS_DEFAULTS,
       command: "bun",
-      args: ["run", config.buildScript],
+      args: ["run", SITE_BUILD_SCRIPT],
       stdout: "inherit",
       stderr: "inherit",
     });
-    if (exitCode !== 0) return yield* Effect.fail(`bun run ${config.buildScript} exited with code ${exitCode}`);
+    if (exitCode !== 0) return yield* Effect.fail(`bun run ${SITE_BUILD_SCRIPT} exited with code ${exitCode}`);
 
-    const index = join(config.outputDir, SITE_INDEX_FILE);
-    if (!(yield* this.exists(index))) {
+    const outputDir = yield* this.outputDir();
+    const indexPath = join(outputDir, SITE_INDEX_FILE);
+    const displayIndex = join(SITE_OUTPUT_DIR, SITE_INDEX_FILE);
+    if (!(yield* this.exists(indexPath))) {
       return yield* Effect.fail(
-        `bun run ${config.buildScript} wrote no ${index}, which Cloudflare Pages serves at the site's root; is jive.${ABSTRACT_KEY}.outputDir "${config.outputDir}" where it writes the site?`,
+        `bun run ${SITE_BUILD_SCRIPT} wrote no ${displayIndex}, which Cloudflare Pages serves at the site's root; ensure the "${SITE_BUILD_SCRIPT}" script writes its output into "${SITE_OUTPUT_DIR}/"`,
       );
     }
-    yield* Effect.log(`Built the site into ${config.outputDir}${Option.isSome(config.domain) ? `, for ${config.domain.value}` : ""}`);
+    yield* Effect.log(`Built the site into ${SITE_OUTPUT_DIR}${Option.isSome(config.domain) ? `, for ${config.domain.value}` : ""}`);
   }
 
-  *check(config: AppCloudflarePagesConfig): EffectGen<void, string> {
-    const index = join(config.outputDir, SITE_INDEX_FILE);
-    if (!(yield* this.exists(index))) {
-      return yield* Effect.fail(`${config.outputDir} is not a site ready to publish; run jive:cicd:build:\n  - ${index} is missing`);
+  *check(): EffectGen<void, string> {
+    const outputDir = yield* this.outputDir();
+    const indexPath = join(outputDir, SITE_INDEX_FILE);
+    const displayIndex = join(SITE_OUTPUT_DIR, SITE_INDEX_FILE);
+    if (!(yield* this.exists(indexPath))) {
+      return yield* Effect.fail(`${SITE_OUTPUT_DIR} is not a site ready to publish; run jive:cicd:build:\n  - ${displayIndex} is missing`);
     }
     // Verify the output tree contains only regular files and folders (no symlinks or .git metadata).
-    yield* this.files(config);
+    yield* this.files();
   }
 
-  *files(config: AppCloudflarePagesConfig): EffectGen<ReadonlyArray<string>, string> {
+  *files(): EffectGen<ReadonlyArray<string>, string> {
+    const outputDir = yield* this.outputDir();
     const discovered = yield* this.siteFiles({
-      root: config.outputDir,
+      root: outputDir,
       relative: "",
     });
     return [...discovered].sort();
   }
 
-  *blobs(config: AppCloudflarePagesConfig): EffectGen<ReadonlyArray<BuiltFile>, string> {
+  *blobs(): EffectGen<ReadonlyArray<BuiltFile>, string> {
     const built: Array<BuiltFile> = [];
     // One file in memory at a time: a site may be larger than is worth holding whole.
-    for (const path of yield* this.files(config)) {
-      const bytes = yield* this.contents(config, path);
+    for (const path of yield* this.files()) {
+      const bytes = yield* this.contents(path);
       built.push({ path, sha: gitBlobSha(bytes), size: bytes.byteLength });
     }
     return built;
   }
 
-  *contents(config: AppCloudflarePagesConfig, path: string): EffectGen<Uint8Array, string> {
-    const file = join(config.outputDir, path);
+  *contents(path: string): EffectGen<Uint8Array, string> {
+    const outputDir = yield* this.outputDir();
+    const file = join(outputDir, path);
     return yield* pipe(
       this.getDependency(FileSystem.FileSystem).readFile(file),
-      Effect.mapError((e) => `Cannot read ${file}: ${e.message}`),
+      Effect.mapError((e) => `Cannot read ${join(SITE_OUTPUT_DIR, path)}: ${e.message}`),
     );
+  }
+
+  private *outputDir(): EffectGen<string, string> {
+    const rootDir = yield* this.dependencies.OSPlatform.getCurrentDirectory();
+    return join(rootDir, SITE_OUTPUT_DIR);
   }
 
   /** Every file under `root`/`relative`, as a path relative to `root` with "/" between folders. */
@@ -69,17 +80,17 @@ export class SiteImpl extends implementing(appCloudflarePagesModules.Site).uses(
     const folder = join(input.root, input.relative);
     const entries = yield* pipe(
       this.getDependency(FileSystem.FileSystem).readDirectoryEntries(folder),
-      Effect.mapError((e) => `Cannot list ${folder}: ${e.message}`),
+      Effect.mapError((e) => `Cannot list ${join(SITE_OUTPUT_DIR, input.relative)}: ${e.message}`),
     );
     const files: Array<string> = [];
     for (const entry of entries) {
       const relative = posix.join(input.relative, entry.name);
       if (entry.name === ".git") {
-        return yield* Effect.fail(`${join(input.root, relative)} is a .git entry; the built site may not contain Git metadata`);
+        return yield* Effect.fail(`${join(SITE_OUTPUT_DIR, relative)} is a .git entry; the built site may not contain Git metadata`);
       }
       if (entry.type === "File") files.push(relative);
       else if (entry.type === "Directory") files.push(...(yield* this.siteFiles({ root: input.root, relative })));
-      else return yield* Effect.fail(`${join(input.root, relative)} is a ${entry.type}, not a file; the site may hold only files and folders`);
+      else return yield* Effect.fail(`${join(SITE_OUTPUT_DIR, relative)} is a ${entry.type}, not a file; the site may hold only files and folders`);
     }
     return files;
   }

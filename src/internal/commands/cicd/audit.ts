@@ -4,10 +4,10 @@ import { ABSTRACT_PACKAGE_NAME } from "../../common/constants";
 import { layerLive } from "../../common/layer";
 import { appCloudflarePagesModules } from "../../modules";
 import { validateAppCloudflarePagesManifest } from "../../modules/package/impl";
-import { ABSTRACT_KEY, PackageJsonSchema } from "../../public/manifest";
+import { PackageJsonSchema, SITE_OUTPUT_DIR } from "../../public/manifest";
 
 /**
- * Reusable `AuditPhase` that verifies the built Cloudflare Pages site output has `index.html` and contains only
+ * Reusable `AuditPhase` that verifies the built Cloudflare Pages site output has `dist/index.html` and contains only
  * regular files and directories (no symlinks or `.git` metadata).
  */
 export const siteAuditPhase: AuditPhase<Layer.Success<typeof layerLive>> = {
@@ -16,10 +16,9 @@ export const siteAuditPhase: AuditPhase<Layer.Success<typeof layerLive>> = {
   trigger: AuditPhaseTrigger.Always(),
   run: () =>
     Effect.gen(function* () {
-      const packageJson = yield* (yield* appCloudflarePagesModules.Package).load();
-      const config = packageJson.jive[ABSTRACT_KEY];
-      yield* (yield* appCloudflarePagesModules.Site).check(config);
-      yield* Effect.log(`${config.outputDir} is ready to deploy`);
+      yield* (yield* appCloudflarePagesModules.Package).load();
+      yield* (yield* appCloudflarePagesModules.Site).check();
+      yield* Effect.log(`${SITE_OUTPUT_DIR} is ready to deploy`);
     }),
 };
 
