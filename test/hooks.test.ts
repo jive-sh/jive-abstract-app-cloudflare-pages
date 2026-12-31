@@ -1,12 +1,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Array as Arr, Option, Record, Schema } from "effect";
-import { BuildPlan, DeployPlan, UnifiedDeployPlan, currentEnvironment } from "jive-abstract-library";
+import { Array as Arr, Option, Record, Schema, pipe } from "effect";
+import { BuildPlan, DeployPlan, PACKAGE_SCHEMA_FILE, UnifiedDeployPlan, currentEnvironment, renderPackageSchema } from "jive-abstract-library";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { PackageJsonSchema } from "../src";
 import { gitBlobSha } from "../src/internal/common/git-blob";
-import { PACKAGE_SCHEMA_FILE, renderPackageJsonSchema } from "../src/internal/common/package-schema";
 import { emptySite, fakeJiveOnPath, type FakeJiveOnPath } from "./fake-jive-on-path";
 
 setDefaultTimeout(60_000);
@@ -35,7 +34,14 @@ const prContext = {
 };
 
 async function run(command: ReadonlyArray<string>, input: { readonly cwd: string; readonly env: Record<string, string> }) {
-  const proc = Bun.spawn([...command], { cwd: input.cwd, env: { ...currentEnvironment(), ...input.env }, stdout: "pipe", stderr: "pipe" });
+  const baseEnv = pipe(
+    currentEnvironment(),
+    Record.remove("JIVE_BUILD_TARGET"),
+    Record.remove("JIVE_DELEGATED_AUDIT"),
+    Record.remove("JIVE_AUDIT_FULL"),
+    Record.remove("JIVE_AUDIT_BASE"),
+  );
+  const proc = Bun.spawn([...command], { cwd: input.cwd, env: { ...baseEnv, ...input.env }, stdout: "pipe", stderr: "pipe" });
   const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   return { exitCode, stdout, stderr };
 }
@@ -55,7 +61,6 @@ describe("hooks", () => {
     expect(plan).toEqual({
       tasks: [{ id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] }],
       ordering: "parallel",
-      assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
     });
   });
 
@@ -67,7 +72,7 @@ describe("hooks", () => {
     expect(existsSync(join(dist, "index.html"))).toBe(true);
     expect(existsSync(join(dist, "CNAME"))).toBe(false);
     expect(existsSync(join(dist, ".nojekyll"))).toBe(false);
-    expect(readFileSync(join(fixture, PACKAGE_SCHEMA_FILE), "utf8")).toBe(renderPackageJsonSchema(PackageJsonSchema));
+    expect(readFileSync(join(fixture, PACKAGE_SCHEMA_FILE), "utf8")).toBe(renderPackageSchema(PackageJsonSchema));
   });
 
   test("unified deploy-plan plans an isolated Preview deploy on PULL_REQUEST", async () => {
@@ -226,7 +231,7 @@ describe("hooks", () => {
 });
 
 describe("create and audit", () => {
-  const audit = () => run(["bun", cli, "cicd", "audit"], { cwd: created, env: {} });
+  const audit = (args: ReadonlyArray<string> = [], env: Record<string, string> = {}) => run(["bun", cli, "cicd", "audit", ...args], { cwd: created, env });
 
   beforeAll(async () => {
     const { exitCode, stderr } = await run(["bun", cli, "create", created, "--name", "@acme/docs", "--domain", "docs.example.com", "--skip-install"], {
@@ -234,7 +239,7 @@ describe("create and audit", () => {
       env: {},
     });
     expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
-    expect(readFileSync(join(created, PACKAGE_SCHEMA_FILE), "utf8")).toBe(renderPackageJsonSchema(PackageJsonSchema));
+    expect(readFileSync(join(created, PACKAGE_SCHEMA_FILE), "utf8")).toBe(renderPackageSchema(PackageJsonSchema));
 
     const build = await run(["bun", cli, "cicd", "build"], { cwd: created, env: {} });
     expect({ exitCode: build.exitCode, stderr: build.exitCode === 0 ? "" : build.stderr }).toEqual({ exitCode: 0, stderr: "" });
@@ -253,7 +258,39 @@ describe("create and audit", () => {
     expect(stderr).toContain("dist is ready to deploy");
   });
 
-  test("audit fails when package.schema.json is missing, stale, or $schema is wrong", async () => {
+  test("audit supports --all forwarding and handles JIVE_BUILD_TARGET (base, platform, and unknown targets)", async () => {
+    const titlePath = join(created, "src", "title.ts");
+    const titleTestPath = join(created, "src", "title.test.ts");
+    writeFileSync(titlePath, "export const setTitle = (title: string): void => {\n  document.title = title;\n};\n");
+    writeFileSync(
+      titleTestPath,
+      'import { expect, test } from "bun:test";\nimport { setTitle } from "./title";\n\ntest("is a function", () => {\n  expect(typeof setTitle).toBe("function");\n});\n',
+    );
+    try {
+      const fullAudit = await audit(["--all"]);
+      expect({ exitCode: fullAudit.exitCode, stderr: fullAudit.exitCode === 0 ? "" : fullAudit.stderr }).toEqual({ exitCode: 0, stderr: "" });
+      expect(fullAudit.stderr).toContain("JIVE_AUDIT_FULL is set");
+      expect(fullAudit.stderr).toContain("dist is ready to deploy");
+
+      const baseTarget = await audit([], { JIVE_BUILD_TARGET: "base" });
+      expect({ exitCode: baseTarget.exitCode, stderr: baseTarget.exitCode === 0 ? "" : baseTarget.stderr }).toEqual({ exitCode: 0, stderr: "" });
+      expect(baseTarget.stderr).toContain("dist is ready to deploy");
+
+      const platformTarget = await audit([], { JIVE_BUILD_TARGET: "linux-x64" });
+      expect(platformTarget.exitCode).toBe(1);
+      expect(platformTarget.stderr).toContain("dist/linux-x64/package.json");
+      expect(platformTarget.stderr).not.toContain("dist is ready to deploy");
+
+      const unknownTarget = await audit([], { JIVE_BUILD_TARGET: "bogus" });
+      expect(unknownTarget.exitCode).toBe(1);
+      expect(unknownTarget.stderr).toContain('Unknown JIVE_BUILD_TARGET "bogus"');
+    } finally {
+      rmSync(titlePath, { force: true });
+      rmSync(titleTestPath, { force: true });
+    }
+  });
+
+  test("audit fails when package.schema.json is missing, stale, or $schema is missing/wrong", async () => {
     const schemaPath = join(created, PACKAGE_SCHEMA_FILE);
     const originalSchema = readFileSync(schemaPath, "utf8");
     const packageJsonPath = join(created, "package.json");
@@ -275,7 +312,13 @@ describe("create and audit", () => {
       writeFileSync(packageJsonPath, `${JSON.stringify({ ...parsed, $schema: "./wrong.schema.json" }, JSON.parse("null"), 2)}\n`);
       const wrongRef = await audit();
       expect(wrongRef.exitCode).toBe(1);
-      expect(wrongRef.stderr).toContain('package.json must set "$schema": "./package.schema.json"');
+      expect(wrongRef.stderr).toContain('must declare "$schema": "./package.schema.json"');
+
+      const withoutSchema = Record.remove(parsed, "$schema");
+      writeFileSync(packageJsonPath, `${JSON.stringify(withoutSchema, JSON.parse("null"), 2)}\n`);
+      const missingRef = await audit();
+      expect(missingRef.exitCode).toBe(1);
+      expect(missingRef.stderr).toContain('must declare "$schema": "./package.schema.json"');
     } finally {
       writeFileSync(packageJsonPath, originalPackageJson);
       writeFileSync(schemaPath, originalSchema);
@@ -310,5 +353,5 @@ test("dev writes package.schema.json, and again when package.json changes", asyn
     dev.kill();
   }
   expect(await new Response(dev.stderr).text()).toContain(`Watching ${created} (package.json)`);
-  expect(readFileSync(schema, "utf8")).toBe(renderPackageJsonSchema(PackageJsonSchema));
+  expect(readFileSync(schema, "utf8")).toBe(renderPackageSchema(PackageJsonSchema));
 });
