@@ -4,6 +4,8 @@ import { TestClock } from "effect/testing";
 import { effunct, type EffectGen } from "effective-modules";
 import type { PipelineContext } from "jive-abstract-library";
 import { siteFileLimits } from "jive-resource-provider-static-site-host";
+import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import { gitBlobSha } from "../../common/git-blob";
 import { PackageJsonSchema, type PackageJson } from "../../public/manifest";
 import { DomainHostImpl } from "../domain-host/impl";
@@ -13,7 +15,7 @@ import { PackageImpl } from "../package/impl";
 import { SiteImpl } from "../site/impl";
 import type { BuiltFile } from "../site/interface";
 import { StaticSiteHostImpl } from "../static-site-host/impl";
-import type { SiteAddress, SiteBlob, SiteInfo, SitePreview, SitePublication } from "../static-site-host/interface";
+import type { SiteAddress, SiteBlob, SiteFileContent, SiteInfo, SitePreview, SitePublication } from "../static-site-host/interface";
 import { BUILD_POLL_INTERVAL, BUILD_TIMEOUT, DeployerImpl, candidateZonesFor, normalizeDnsName, relativeDnsNameInZone, stagingBatches } from "./impl";
 
 function test(name: string, body: () => EffectGen<void, unknown, never>) {
@@ -94,6 +96,11 @@ type Built = Readonly<Record<string, string | Uint8Array>>;
 const SITE: Built = { "index.html": "<h1>docs</h1>", "_astro/app.js": "console.log(1)" };
 const bytesOf = (value: string | Uint8Array): Uint8Array => (typeof value === "string" ? new TextEncoder().encode(value) : value);
 const blobsOf = (built: Built): ReadonlyArray<SiteBlob> => Object.entries(built).map(([path, value]) => ({ path, sha: gitBlobSha(bytesOf(value)) }));
+/** Simulates Cloudflare Pages' opaque 32-hex asset hash derived from `base64(bytes) + extWithoutDot`. */
+const opaqueHostSha = (path: string, bytes: Uint8Array): string =>
+  createHash("sha256").update(Buffer.from(bytes).toString("base64")).update(posix.extname(path).slice(1)).digest("hex").slice(0, 32);
+const opaqueBlobsOf = (built: Built): ReadonlyArray<SiteBlob> =>
+  Object.entries(built).map(([path, value]) => ({ path, sha: opaqueHostSha(path, bytesOf(value)) }));
 
 type RecordSetSpec = { readonly zone: string; readonly name: string; readonly type: string; readonly values: ReadonlyArray<string> };
 
@@ -104,7 +111,7 @@ interface Scenario {
   readonly maybeDomain: Option.Option<string>;
   readonly built: Built;
   readonly published: Result.Result<{ readonly maybeHead: Option.Option<string>; readonly files: ReadonlyArray<SiteBlob> }, string>;
-  readonly stage: (files: ReadonlyArray<{ readonly path: string }>) => Result.Result<void, string>;
+  readonly stage: (files: ReadonlyArray<SiteFileContent>) => Result.Result<ReadonlyArray<SiteBlob>, string>;
   readonly publish: Result.Result<string, string>;
   readonly publishPreview: Result.Result<SitePreview, string>;
   readonly publications: Arr.NonEmptyReadonlyArray<SitePublication>;
@@ -123,7 +130,7 @@ const FIRST_PRODUCTION: Scenario = {
   maybeDomain: Option.none(),
   built: SITE,
   published: Result.succeed({ maybeHead: Option.none(), files: [] }),
-  stage: () => Result.void,
+  stage: (files) => Result.succeed(files.map(({ path, bytes }) => ({ path, sha: gitBlobSha(bytes) }))),
   publish: Result.succeed(REVISION),
   publishPreview: Result.succeed({ revision: PREVIEW_REVISION, url: PREVIEW_URL }),
   publications: [{ status: "served" }],
@@ -215,7 +222,7 @@ function deployWith(scenario: Scenario) {
         yield* record({ method: "publishedFiles", site });
         return yield* Effect.fromResult(scenario.published);
       },
-      *stageFiles(site: SiteAddress, files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>) {
+      *stageFiles(site: SiteAddress, files: ReadonlyArray<SiteFileContent>) {
         const bytesMatch = files.every(
           ({ path, bytes }) => gitBlobSha(bytes) === gitBlobSha(bytesOf(Option.getOrThrow(Option.fromUndefinedOr(scenario.built[path])))),
         );
@@ -235,7 +242,7 @@ function deployWith(scenario: Scenario) {
         if (Arr.isReadonlyArrayNonEmpty(later)) publications = later;
         return answer;
       },
-      *stagePreviewFiles(site: SiteAddress, files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>) {
+      *stagePreviewFiles(site: SiteAddress, files: ReadonlyArray<SiteFileContent>) {
         const bytesMatch = files.every(
           ({ path, bytes }) => gitBlobSha(bytes) === gitBlobSha(bytesOf(Option.getOrThrow(Option.fromUndefinedOr(scenario.built[path])))),
         );
@@ -328,6 +335,40 @@ describe("production deploy without custom domain", () => {
       files: blobsOf(built),
       maybeExpectedHead: Option.some(HEAD),
     });
+  });
+
+  test("forwards opaque 32-hex host SHAs verbatim to publish and keeps identical bytes with different extensions distinct", function* () {
+    const built = { "index.html": "<h1>same</h1>", "copy.html": "<h1>same</h1>", "note.txt": "<h1>same</h1>", "_astro/app.js": "console.log(1)" };
+    const { result, calls } = yield* deployWith({
+      ...FIRST_PRODUCTION,
+      built,
+      published: Result.succeed({ maybeHead: Option.some(HEAD), files: opaqueBlobsOf(SITE) }),
+      stage: (files) => Result.succeed(files.map(({ path, bytes }) => ({ path, sha: opaqueHostSha(path, bytes) }))),
+    });
+    expect(result).toEqual(Result.void);
+    expect(calls.filter((call) => call.method === "stageFiles")).toEqual([
+      { method: "stageFiles", site: ADDRESS, paths: ["index.html", "note.txt", "_astro/app.js"], bytesMatch: true },
+    ]);
+    const expectedFiles = opaqueBlobsOf(built);
+    const indexSha = opaqueHostSha("index.html", bytesOf(built["index.html"]));
+    const copySha = opaqueHostSha("copy.html", bytesOf(built["copy.html"]));
+    const noteSha = opaqueHostSha("note.txt", bytesOf(built["note.txt"]));
+    expect(indexSha).not.toBe(gitBlobSha(bytesOf(built["index.html"])));
+    expect(indexSha).toBe(copySha);
+    expect(indexSha).not.toBe(noteSha);
+    expect(Option.getOrThrow(Arr.findFirst(calls, ({ method }) => method === "publish"))).toMatchObject({
+      files: expectedFiles,
+      maybeExpectedHead: Option.some(HEAD),
+    });
+  });
+
+  test("refuses production publish when stageFiles omits a staged path", function* () {
+    const { result, calls } = yield* deployWith({
+      ...FIRST_PRODUCTION,
+      stage: (files) => Result.succeed(files.slice(0, 1).map(({ path, bytes }) => ({ path, sha: opaqueHostSha(path, bytes) }))),
+    });
+    expect(result).toEqual(Result.fail("Jive-sh/docs's host did not return a staged blob for _astro/app.js; nothing was published"));
+    expect(calls.some((call) => call.method === "publish")).toBe(false);
   });
 
   test("refuses a production deploy on a PULL_REQUEST event before touching the host", function* () {
@@ -556,6 +597,30 @@ describe("isolated PR preview deploy", () => {
       { method: "previewPublication", site: ADDRESS, revision: PREVIEW_REVISION },
       { method: "previewPublication", site: ADDRESS, revision: PREVIEW_REVISION },
     ]);
+  });
+
+  test("forwards opaque 32-hex host SHAs verbatim to publishPreview and keeps identical bytes with different extensions distinct", function* () {
+    const built = { "index.html": "<h1>docs</h1>", "copy.html": "<h1>docs</h1>", "note.txt": "<h1>docs</h1>", "_astro/app.js": "console.log(1)" };
+    const { result, calls } = yield* deployWith({
+      ...PR_PREVIEW,
+      built,
+      stage: (files) => Result.succeed(files.map(({ path, bytes }) => ({ path, sha: opaqueHostSha(path, bytes) }))),
+    });
+    expect(result).toEqual(Result.void);
+    expect(calls.filter((call) => call.method === "stagePreviewFiles")).toEqual([
+      { method: "stagePreviewFiles", site: ADDRESS, paths: ["index.html", "note.txt", "_astro/app.js"], bytesMatch: true },
+    ]);
+    const expectedFiles = opaqueBlobsOf(built);
+    const indexSha = opaqueHostSha("index.html", bytesOf(built["index.html"]));
+    const copySha = opaqueHostSha("copy.html", bytesOf(built["copy.html"]));
+    const noteSha = opaqueHostSha("note.txt", bytesOf(built["note.txt"]));
+    expect(indexSha).not.toBe(gitBlobSha(bytesOf(built["index.html"])));
+    expect(indexSha).toBe(copySha);
+    expect(indexSha).not.toBe(noteSha);
+    expect(Option.getOrThrow(Arr.findFirst(calls, ({ method }) => method === "publishPreview"))).toMatchObject({
+      branch: "pr-42",
+      files: expectedFiles,
+    });
   });
 
   test("refuses Preview deploy when previews are disabled", function* () {

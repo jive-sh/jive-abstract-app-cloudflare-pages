@@ -2,12 +2,13 @@ import { Array as Arr, Duration, Effect, Option, Result } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
 import { PREVIEW_ENVIRONMENT, isEnvironment, type PipelineContext } from "jive-abstract-library";
 import { siteFileLimits } from "jive-resource-provider-static-site-host";
+import { posix } from "node:path";
 import { ABSTRACT_KEY, SITE_OUTPUT_DIR, previewsEnabled, resolvedSiteDeployTarget } from "../../public/manifest";
 import { cloudflarePagesProjectName, previewBranchName } from "../../public/site-url";
 import { appCloudflarePagesModules } from "../index";
 import type { DnsZone } from "../domain-host/interface";
 import type { BuiltFile } from "../site/interface";
-import type { SiteAddress, SitePublication } from "../static-site-host/interface";
+import type { SiteAddress, SiteBlob, SiteFileContent, SitePublication } from "../static-site-host/interface";
 import type { DeployInput, IDeployer } from "./interface";
 
 /** How often the deploy asks whether Cloudflare Pages serves the deployed revision, and how long it waits in all. */
@@ -45,6 +46,15 @@ export function candidateZonesFor(domain: string): ReadonlyArray<string> {
     candidates.push(labels.slice(start).join("."));
   }
   return candidates;
+}
+
+/**
+ * Deduplication key for staging a built file: pairs its content hash with its POSIX filename extension so hosts whose
+ * asset hashes depend on extension (such as Cloudflare Pages BLAKE3 hashes) keep identical bytes under different
+ * extensions distinct while still avoiding duplicate uploads of identical same-extension files.
+ */
+export function stagingKey(file: { readonly path: string; readonly sha: string }): string {
+  return `${file.sha}\0${posix.extname(file.path)}`;
 }
 
 /**
@@ -114,12 +124,13 @@ export class DeployerImpl
       }
       const built = yield* this.prepareSite();
       const site = this.siteAddress(context);
-      const toStage = Arr.dedupeWith(built, (left, right) => left.sha === right.sha);
-      yield* this.stageAll({ site, toStage, totalFiles: built.length, label: `preview (${branch})`, mode: "preview" });
+      const toStage = Arr.dedupeWith(built, (left, right) => stagingKey(left) === stagingKey(right));
+      const stagedShas = yield* this.stageAll({ site, toStage, totalFiles: built.length, label: `preview (${branch})`, mode: "preview" });
+      const files = yield* this.resolvePublishFiles({ site, built, shasByKey: stagedShas });
 
       const preview = yield* StaticSiteHost.publishPreview(site, {
         branch,
-        files: built.map(({ path, sha }) => ({ path, sha })),
+        files,
         message: `Preview ${site.site}@${context.sourceCommitSha} (${branch})`,
       });
       yield* Effect.log(`${site.site} preview is published at ${preview.url} (${preview.revision}); waiting for Cloudflare Pages to serve it`);
@@ -144,15 +155,16 @@ export class DeployerImpl
     const site = this.siteAddress(context);
     yield* Effect.log(`Reading what ${site.site} serves, through ${site.organization}'s static site host`);
     const served = yield* StaticSiteHost.publishedFiles(site);
-    const known = new Set(served.files.map(({ sha }) => sha));
+    const knownByKey = new Map(served.files.map((file) => [stagingKey(file), file.sha]));
     const toStage = Arr.dedupeWith(
-      built.filter(({ sha }) => !known.has(sha)),
-      (left, right) => left.sha === right.sha,
+      built.filter((file) => !knownByKey.has(stagingKey(file))),
+      (left, right) => stagingKey(left) === stagingKey(right),
     );
-    yield* this.stageAll({ site, toStage, totalFiles: built.length, label: site.site, mode: "production" });
+    const stagedShas = yield* this.stageAll({ site, toStage, totalFiles: built.length, label: site.site, mode: "production" });
+    const files = yield* this.resolvePublishFiles({ site, built, shasByKey: new Map([...knownByKey, ...stagedShas]) });
 
     const revision = yield* StaticSiteHost.publish(site, {
-      files: built.map(({ path, sha }) => ({ path, sha })),
+      files,
       message: `Deploy ${site.site}@${context.sourceCommitSha} to ${environment}`,
       maybeExpectedHead: served.maybeHead,
     });
@@ -262,22 +274,47 @@ export class DeployerImpl
     readonly totalFiles: number;
     readonly label: string;
     readonly mode: "production" | "preview";
-  }): EffectGen<void, string> {
+  }): EffectGen<ReadonlyMap<string, string>, string> {
     const { Site, StaticSiteHost } = this.dependencies;
     const batches = stagingBatches(input.toStage);
+    const hostShasByKey = new Map<string, string>();
     yield* Effect.log(
       `${input.toStage.length} of ${input.totalFiles} files in ${SITE_OUTPUT_DIR} to stage for ${input.label}${batches.length > 0 ? ` in ${batches.length} call${batches.length === 1 ? "" : "s"}` : ""}`,
     );
     for (const [index, batch] of batches.entries()) {
-      const files: Array<{ readonly path: string; readonly bytes: Uint8Array }> = [];
+      const files: Array<SiteFileContent> = [];
       for (const { path } of batch) files.push({ path, bytes: yield* Site.contents(path) });
-      if (input.mode === "preview") {
-        yield* StaticSiteHost.stagePreviewFiles(input.site, files);
-      } else {
-        yield* StaticSiteHost.stageFiles(input.site, files);
+      const staged =
+        input.mode === "preview"
+          ? yield* StaticSiteHost.stagePreviewFiles(input.site, files)
+          : yield* StaticSiteHost.stageFiles(input.site, files);
+      const stagedByPath = new Map(staged.map(({ path, sha }) => [path, sha]));
+      for (const file of batch) {
+        const maybeHostSha = Option.fromUndefinedOr(stagedByPath.get(file.path));
+        if (Option.isNone(maybeHostSha)) {
+          return yield* Effect.fail(`${input.site.site}'s host did not return a staged blob for ${file.path}; nothing was published`);
+        }
+        hostShasByKey.set(stagingKey(file), maybeHostSha.value);
       }
       yield* Effect.log(`Staged ${batch.length} files (${index + 1} of ${batches.length})`);
     }
+    return hostShasByKey;
+  }
+
+  private *resolvePublishFiles(input: {
+    readonly site: SiteAddress;
+    readonly built: ReadonlyArray<BuiltFile>;
+    readonly shasByKey: ReadonlyMap<string, string>;
+  }): EffectGen<ReadonlyArray<SiteBlob>, string> {
+    const files: Array<SiteBlob> = [];
+    for (const file of input.built) {
+      const maybeSha = Option.fromUndefinedOr(input.shasByKey.get(stagingKey(file)));
+      if (Option.isNone(maybeSha)) {
+        return yield* Effect.fail(`${input.site.site}'s host did not return a staged blob for ${file.path}; nothing was published`);
+      }
+      files.push({ path: file.path, sha: maybeSha.value });
+    }
+    return files;
   }
 
   /** Asks until Cloudflare Pages serves `revision` or fails to build it, for at most `BUILD_TIMEOUT`. */

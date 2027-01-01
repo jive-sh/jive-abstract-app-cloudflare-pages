@@ -131,14 +131,14 @@ describe("production operations", () => {
     expect(first.result).toEqual(expect.objectContaining({ _tag: "Success", success: { maybeHead: Option.none(), files: [] } }));
   });
 
-  test("stageFiles sends base64 bytes and verifies returned blobs", async () => {
+  test("stageFiles sends base64 bytes and returns validated host-supplied blobs (40-hex git SHA or opaque 32-hex hash)", async () => {
     const files = [
       { path: "index.html", bytes: index },
       { path: "logo.png", bytes: png },
     ];
-    const blobs = files.map(({ path, bytes }) => ({ path, sha: gitBlobSha(bytes) }));
-    const { result, asked } = await host([{ status: "staged", files: blobs }], (sites) => sites.stageFiles(site, files));
-    expect(result._tag).toBe("Success");
+    const gitBlobs = files.map(({ path, bytes }) => ({ path, sha: gitBlobSha(bytes) }));
+    const { result, asked } = await host([{ status: "staged", files: gitBlobs }], (sites) => sites.stageFiles(site, files));
+    expect(result).toEqual(expect.objectContaining({ _tag: "Success", success: gitBlobs }));
     expect(asked).toEqual([
       on("stageFiles", {
         files: [
@@ -148,8 +148,49 @@ describe("production operations", () => {
       }),
     ]);
 
-    const bad = await host([{ status: "staged", files: [...blobs].reverse() }], (sites) => sites.stageFiles(site, files));
-    expect(bad.result).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("answered other blobs") }));
+    const opaqueBlobs = [
+      { path: "index.html", sha: "a".repeat(32) },
+      { path: "logo.png", sha: "b".repeat(32) },
+    ];
+    const reorderedFiles = [
+      { path: "logo.png", sha: ` ${"b".repeat(32)} ` },
+      { path: "index.html", sha: "a".repeat(32) },
+    ];
+    const reordered = await host([{ status: "staged", files: reorderedFiles }], (sites) => sites.stageFiles(site, files));
+    expect(reordered.result).toEqual(expect.objectContaining({ _tag: "Success", success: opaqueBlobs }));
+  });
+
+  test("stageFiles refuses missing, unexpected, duplicate paths or blank sha values", async () => {
+    const files = [
+      { path: "index.html", bytes: index },
+      { path: "logo.png", bytes: png },
+    ];
+    const omitted = await host([{ status: "staged", files: [{ path: "index.html", sha: "a".repeat(32) }] }], (sites) => sites.stageFiles(site, files));
+    expect(omitted.result).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("omitted staged file logo.png") }));
+
+    const extraFiles = [
+      { path: "index.html", sha: "a".repeat(32) },
+      { path: "logo.png", sha: "b".repeat(32) },
+      { path: "extra.txt", sha: "c".repeat(32) },
+    ];
+    const extra = await host([{ status: "staged", files: extraFiles }], (sites) => sites.stageFiles(site, files));
+    expect(extra.result).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("unexpected staged file extra.txt") }));
+
+    const duplicateFiles = [
+      { path: "index.html", sha: "a".repeat(32) },
+      { path: "index.html", sha: "b".repeat(32) },
+    ];
+    const duplicate = await host([{ status: "staged", files: duplicateFiles }], (sites) => sites.stageFiles(site, files));
+    expect(duplicate.result).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("duplicate staged file index.html") }));
+
+    for (const blankSha of ["", "   "]) {
+      const blankFiles = [
+        { path: "index.html", sha: blankSha },
+        { path: "logo.png", sha: "b".repeat(32) },
+      ];
+      const { result } = await host([{ status: "staged", files: blankFiles }], (sites) => sites.stageFiles(site, files));
+      expect(result).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("blank blob hash for staged file index.html") }));
+    }
   });
 
   test("publish sends files, message, and expectedHeadSha", async () => {
@@ -172,17 +213,23 @@ describe("production operations", () => {
 });
 
 describe("isolated preview operations", () => {
-  test("stagePreviewFiles sends base64 bytes via stagePreviewFiles and verifies blobs", async () => {
+  test("stagePreviewFiles sends base64 bytes and returns validated host-supplied blobs, refusing invalid answers", async () => {
     const files = [{ path: "index.html", bytes: index }];
-    const blobs = [{ path: "index.html", sha: gitBlobSha(index) }];
-    const { result, asked } = await host([{ status: "staged", files: blobs }], (sites) => sites.stagePreviewFiles(site, files));
-    expect(result._tag).toBe("Success");
+    const opaqueBlobs = [{ path: "index.html", sha: "f".repeat(32) }];
+    const { result, asked } = await host([{ status: "staged", files: opaqueBlobs }], (sites) => sites.stagePreviewFiles(site, files));
+    expect(result).toEqual(expect.objectContaining({ _tag: "Success", success: opaqueBlobs }));
     expect(asked).toEqual([
       on("stagePreviewFiles", {
         files: [{ path: "index.html", contentBase64: Buffer.from(index).toString("base64") }],
       }),
     ]);
     expect((await host([{ status: "missing" }], (sites) => sites.stagePreviewFiles(site, files))).result).toEqual(MISSING);
+    expect((await host([{ status: "staged", files: [] }], (sites) => sites.stagePreviewFiles(site, files))).result).toEqual(
+      expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("omitted staged file index.html") }),
+    );
+    expect((await host([{ status: "staged", files: [{ path: "index.html", sha: "  " }] }], (sites) => sites.stagePreviewFiles(site, files))).result).toEqual(
+      expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining("blank blob hash for staged file index.html") }),
+    );
   });
 
   test("publishPreview sends branch, files, and message and returns revision and isolated preview URL", async () => {
