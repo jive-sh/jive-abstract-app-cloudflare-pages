@@ -1,8 +1,7 @@
 import { Effect, Option, Schema, SchemaIssue, pipe } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
-import { gitBlobSha } from "../../common/git-blob";
 import { appCloudflarePagesModules } from "../index";
-import type { IStaticSiteHost, SiteAddress, SiteBlob, SiteInfo, SitePreview, SitePublication } from "./interface";
+import type { IStaticSiteHost, SiteAddress, SiteBlob, SiteFileContent, SiteInfo, SitePreview, SitePublication } from "./interface";
 
 /** The resource every action here is on, as `jive org <organization> on` names it. */
 export const SITE_RESOURCE = "static-site-host.site";
@@ -87,8 +86,8 @@ export class StaticSiteHostImpl
     return { maybeHead: answer.headSha, files: answer.files };
   }
 
-  *stageFiles(site: SiteAddress, files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>): EffectGen<void, string> {
-    yield* this.stageWithAction(site, "stageFiles", files);
+  *stageFiles(site: SiteAddress, files: ReadonlyArray<SiteFileContent>): EffectGen<ReadonlyArray<SiteBlob>, string> {
+    return yield* this.stageWithAction(site, "stageFiles", files);
   }
 
   *publish(
@@ -111,8 +110,8 @@ export class StaticSiteHostImpl
     return answer;
   }
 
-  *stagePreviewFiles(site: SiteAddress, files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>): EffectGen<void, string> {
-    yield* this.stageWithAction(site, "stagePreviewFiles", files);
+  *stagePreviewFiles(site: SiteAddress, files: ReadonlyArray<SiteFileContent>): EffectGen<ReadonlyArray<SiteBlob>, string> {
+    return yield* this.stageWithAction(site, "stagePreviewFiles", files);
   }
 
   *publishPreview(
@@ -138,8 +137,8 @@ export class StaticSiteHostImpl
   private *stageWithAction(
     site: SiteAddress,
     action: "stageFiles" | "stagePreviewFiles",
-    files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>,
-  ): EffectGen<void, string> {
+    files: ReadonlyArray<SiteFileContent>,
+  ): EffectGen<ReadonlyArray<SiteBlob>, string> {
     const answer = yield* this.act({
       site,
       action,
@@ -147,10 +146,30 @@ export class StaticSiteHostImpl
       schema: Staged,
     });
     if (answer.status === "missing") return yield* Effect.fail(missingSite(site));
-    const expected = files.map(({ path, bytes }) => ({ path, sha: gitBlobSha(bytes) }));
-    if (JSON.stringify(answer.files) !== JSON.stringify(expected)) {
-      return yield* Effect.fail(`${site.site}'s host answered other blobs for the files it staged than their bytes have; nothing was published`);
+    const requestedPaths = new Set(files.map(({ path }) => path));
+    const returned = new Map<string, string>();
+    for (const file of answer.files) {
+      if (!requestedPaths.has(file.path)) {
+        return yield* Effect.fail(`${site.site}'s host answered an unexpected staged file ${file.path}; nothing was published`);
+      }
+      if (returned.has(file.path)) {
+        return yield* Effect.fail(`${site.site}'s host answered duplicate staged file ${file.path}; nothing was published`);
+      }
+      const sha = file.sha.trim();
+      if (sha.length === 0) {
+        return yield* Effect.fail(`${site.site}'s host answered a blank blob hash for staged file ${file.path}; nothing was published`);
+      }
+      returned.set(file.path, sha);
     }
+    const staged: Array<SiteBlob> = [];
+    for (const { path } of files) {
+      const maybeSha = Option.fromUndefinedOr(returned.get(path));
+      if (Option.isNone(maybeSha)) {
+        return yield* Effect.fail(`${site.site}'s host omitted staged file ${path}; nothing was published`);
+      }
+      staged.push({ path, sha: maybeSha.value });
+    }
+    return staged;
   }
 
   /** Runs one action on the site and decodes what it answered, failing on an answer of another shape. */
