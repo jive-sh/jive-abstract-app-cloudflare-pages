@@ -38,7 +38,7 @@ export const FakeJiveState = Schema.Struct({
   previews: Schema.Array(PreviewRecord),
   zones: Schema.Array(FakeZone),
   recordSets: Schema.Array(FakeDnsRecordSet),
-  /** What `publication` / `previewPublication` answers, in turn; its last answer stays. */
+  /** What `publication` / `preview-publication` answers, in turn; its last answer stays. */
   publications: Schema.Array(Schema.Unknown),
   /** The actions refused (keyed by `<resource>:<action>`, `<resource>:<action>:<id>`, or `<action>`), each with stderr text. */
   refusals: Schema.Record(Schema.String, Schema.String),
@@ -53,7 +53,7 @@ const decodeArguments = Schema.decodeUnknownOption(
     Schema.Literal("org"),
     Schema.String,
     Schema.Literal("on"),
-    Schema.Literals(["static-site-host.site", "domain-host.zone", "domain-host.recordSet"]),
+    Schema.Literals(["static-site-host.site", "domain-host.zone", "domain-host.record-set"]),
     Schema.String,
     Schema.Literal("--input"),
     Schema.String,
@@ -141,7 +141,7 @@ function main(): number {
     });
   }
 
-  if (resource === "domain-host.recordSet") {
+  if (resource === "domain-host.record-set") {
     switch (action) {
       case "get": {
         const { id } = decodeIdInput(input);
@@ -206,9 +206,9 @@ function main(): number {
       const next = { ...state, domain: changes.domain };
       return answer({ status: "ready", resource: siteResource(id, next) }, next);
     }
-    case "publishedFiles":
+    case "published-files":
       return answer(encodeFound({ status: "found", headSha: state.headSha, files: state.files }));
-    case "stageFiles": {
+    case "stage-files": {
       const staged = decodeStage(input).files.map(({ path, contentBase64 }) => ({
         path,
         sha: gitBlobSha(new Uint8Array(Buffer.from(contentBase64, "base64"))),
@@ -224,14 +224,14 @@ function main(): number {
       const revision = gitBlobSha(new TextEncoder().encode(JSON.stringify(files)));
       return answer({ status: "published", revision }, { ...state, headSha: Option.some(revision), files });
     }
-    case "stagePreviewFiles": {
+    case "stage-preview-files": {
       const staged = decodeStage(input).files.map(({ path, contentBase64 }) => ({
         path,
         sha: gitBlobSha(new Uint8Array(Buffer.from(contentBase64, "base64"))),
       }));
       return answer({ status: "staged", files: staged }, { ...state, previewBlobs: [...state.previewBlobs, ...staged.map(({ sha }) => sha)] });
     }
-    case "publishPreview": {
+    case "publish-preview": {
       const { id, branch, files } = decodePublishPreview(input);
       if (branch === "main") return refuse('preview branch "main" targets production and is refused');
       const has = new Set(state.previewBlobs);
@@ -243,7 +243,7 @@ function main(): number {
       return answer({ status: "published", revision, url }, { ...state, previews: [...state.previews, { branch, revision, url, files }] });
     }
     case "publication":
-    case "previewPublication": {
+    case "preview-publication": {
       const first = Option.getOrElse(Arr.head(state.publications), (): unknown => ({ status: "served" }));
       const rest = Arr.drop(state.publications, 1);
       return answer(first, { ...state, publications: rest.length > 0 ? rest : [first] });

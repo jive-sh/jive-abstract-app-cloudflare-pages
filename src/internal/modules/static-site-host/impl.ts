@@ -82,13 +82,13 @@ export class StaticSiteHostImpl
   }
 
   *publishedFiles(site: SiteAddress): EffectGen<{ readonly maybeHead: Option.Option<string>; readonly files: ReadonlyArray<SiteBlob> }, string> {
-    const answer = yield* this.act({ site, action: "publishedFiles", input: {}, schema: PublishedFiles });
+    const answer = yield* this.act({ site, action: "published-files", input: {}, schema: PublishedFiles });
     if (answer.status === "missing") return yield* Effect.fail(missingSite(site));
     return { maybeHead: answer.headSha, files: answer.files };
   }
 
   *stageFiles(site: SiteAddress, files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>): EffectGen<void, string> {
-    yield* this.stageWithAction(site, "stageFiles", files);
+    yield* this.stageWithAction(site, "stage-files", files);
   }
 
   *publish(
@@ -112,7 +112,7 @@ export class StaticSiteHostImpl
   }
 
   *stagePreviewFiles(site: SiteAddress, files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>): EffectGen<void, string> {
-    yield* this.stageWithAction(site, "stagePreviewFiles", files);
+    yield* this.stageWithAction(site, "stage-preview-files", files);
   }
 
   *publishPreview(
@@ -121,7 +121,7 @@ export class StaticSiteHostImpl
   ): EffectGen<SitePreview, string> {
     const answer = yield* this.act({
       site,
-      action: "publishPreview",
+      action: "publish-preview",
       input: { branch: input.branch, files: input.files, message: input.message },
       schema: PreviewPublished,
     });
@@ -130,14 +130,14 @@ export class StaticSiteHostImpl
   }
 
   *previewPublication(site: SiteAddress, revision: string): EffectGen<SitePublication, string> {
-    const answer = yield* this.act({ site, action: "previewPublication", input: { revision }, schema: Publication });
+    const answer = yield* this.act({ site, action: "preview-publication", input: { revision }, schema: Publication });
     if (answer.status === "missing") return yield* Effect.fail(missingSite(site));
     return answer;
   }
 
   private *stageWithAction(
     site: SiteAddress,
-    action: "stageFiles" | "stagePreviewFiles",
+    action: "stage-files" | "stage-preview-files",
     files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>,
   ): EffectGen<void, string> {
     const answer = yield* this.act({

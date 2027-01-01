@@ -175,13 +175,14 @@ describe("hooks", () => {
         .map((entry) => relative(dist, join(entry.parentPath, entry.name)))
         .sort()
         .map((path) => ({ path, sha: gitBlobSha(readFileSync(join(dist, path))) }));
-    const actions = () => fake.read().calls.map(({ args }) => args.slice(0, 5).join(" "));
+    const commands = () => fake.read().calls.map(({ args }) => args);
+    const input = ["--input", expect.stringMatching(/^@.+[/\\]input\.json$/)];
+    const site = (action: string) => ["org", "jive-sh", "on", "static-site-host.site", action, ...input];
 
-    test("PR Preview deploy calls stagePreviewFiles, publishPreview, and previewPublication without touching production", async () => {
+    test("PR Preview deploy uses only isolated preview commands", async () => {
       const { exitCode, stdout, stderr } = await deploy("Preview", prContext);
       expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
-      const site = "org jive-sh on static-site-host.site";
-      expect(actions()).toEqual([`${site} stagePreviewFiles`, `${site} publishPreview`, `${site} previewPublication`]);
+      expect(commands()).toEqual([site("stage-preview-files"), site("publish-preview"), site("preview-publication")]);
       expect(fake.read().headSha).toEqual(Option.none());
       expect(fake.read().files).toEqual([]);
       expect(fake.read().previews).toEqual([
@@ -195,11 +196,10 @@ describe("hooks", () => {
       expect(stdout + stderr).not.toContain("request-token");
     });
 
-    test("Production deploy publishes through publishedFiles, stageFiles, publish, and publication", async () => {
+    test("Production deploy reads, stages, publishes and polls the site", async () => {
       const { exitCode, stdout, stderr } = await deploy("Production", mainContext);
       expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
-      const site = "org jive-sh on static-site-host.site";
-      expect(actions()).toEqual([`${site} publishedFiles`, `${site} stageFiles`, `${site} publish`, `${site} publication`]);
+      expect(commands()).toEqual([site("published-files"), site("stage-files"), site("publish"), site("publication")]);
       expect(fake.read().files).toEqual(builtBlobs());
       expect(stdout + stderr).not.toContain("request-token");
     });
@@ -208,7 +208,7 @@ describe("hooks", () => {
       const { exitCode, stderr } = await deploy("Production", prContext);
       expect(exitCode).toBe(1);
       expect(stderr).toContain("Refusing production deploy");
-      expect(actions()).toEqual([]);
+      expect(commands()).toEqual([]);
     });
 
     test("second Production deploy of the same site stages nothing and passes expectedHeadSha", async () => {
@@ -216,16 +216,16 @@ describe("hooks", () => {
       const head = Option.getOrThrow(fake.read().headSha);
       fake.write({ ...fake.read(), calls: [] });
       expect((await deploy("Production", mainContext)).exitCode).toBe(0);
-      expect(actions().map((action) => action.split(" ").slice(-1).join(""))).toEqual(["publishedFiles", "publish", "publication"]);
+      expect(commands()).toEqual([site("published-files"), site("publish"), site("publication")]);
       expect(Option.getOrThrow(Arr.get(fake.read().calls, 1)).input).toMatchObject({ expectedHeadSha: head });
     });
 
     test("a refusal from the organization fails the deploy and stops immediately", async () => {
-      fake.write({ ...emptySite, refusals: { stagePreviewFiles: 'Error: ci-job:99 has no grant of "preview" on the site "jive-sh/docs"' } });
+      fake.write({ ...emptySite, refusals: { "stage-preview-files": 'Error: ci-job:99 has no grant of "preview" on the site "jive-sh/docs"' } });
       const { exitCode, stderr } = await deploy("Preview", prContext);
       expect(exitCode).toBe(1);
       expect(stderr).toContain('has no grant of "preview"');
-      expect(actions()).toEqual(["org jive-sh on static-site-host.site stagePreviewFiles"]);
+      expect(commands()).toEqual([site("stage-preview-files")]);
     });
 
     test("Production deploy with custom domain reconciles Pages domain and DNS recordSet; Preview skips both; refusals/conflicts fail", async () => {
@@ -242,8 +242,7 @@ describe("hooks", () => {
         // Preview deploy must NEVER touch static-site-host.site get/update or domain-host.
         const preview = await deploy("Preview", prContext);
         expect({ exitCode: preview.exitCode, stderr: preview.exitCode === 0 ? "" : preview.stderr }).toEqual({ exitCode: 0, stderr: "" });
-        const site = "org jive-sh on static-site-host.site";
-        expect(actions()).toEqual([`${site} stagePreviewFiles`, `${site} publishPreview`, `${site} previewPublication`]);
+        expect(commands()).toEqual([site("stage-preview-files"), site("publish-preview"), site("preview-publication")]);
 
         // Production deploy with least-privilege zone + recordSet grants migrates CNAME from GitHub Pages -> Cloudflare Pages.
         const initialRecordSet = {
@@ -262,36 +261,30 @@ describe("hooks", () => {
         });
         const firstProd = await deploy("Production", mainContext);
         expect({ exitCode: firstProd.exitCode, stderr: firstProd.exitCode === 0 ? "" : firstProd.stderr }).toEqual({ exitCode: 0, stderr: "" });
-        expect(actions()).toEqual([
-          `${site} publishedFiles`,
-          `${site} stageFiles`,
-          `${site} publish`,
-          `${site} publication`,
-          `${site} get`,
-          `${site} update`,
-          "org jive-sh on domain-host.zone get",
-          "org jive-sh on domain-host.zone get",
-          "org jive-sh on domain-host.recordSet get",
-          "org jive-sh on domain-host.recordSet update",
+        const getZone = ["org", "jive-sh", "on", "domain-host.zone", "get", ...input];
+        const recordSet = (action: string) => ["org", "jive-sh", "on", "domain-host.record-set", action, ...input];
+        expect(commands()).toEqual([
+          site("published-files"),
+          site("stage-files"),
+          site("publish"),
+          site("publication"),
+          site("get"),
+          site("update"),
+          getZone,
+          getZone,
+          recordSet("get"),
+          recordSet("update"),
         ]);
         expect(fake.read().domain).toEqual(Option.some("docs.jive.sh"));
         expect(fake.read().recordSets).toEqual([
           { id: "jive.sh/docs/cname", zone: "jive.sh", name: "docs", type: "CNAME", values: ["jive-sh-docs.pages.dev"], ttlSeconds: Option.none() },
         ]);
 
-        // Second Production deploy is idempotent: skips both static-site-host.site update and domain-host.recordSet writes.
+        // Second Production deploy skips both the site update and DNS writes.
         fake.write({ ...fake.read(), calls: [] });
         const secondProd = await deploy("Production", mainContext);
         expect({ exitCode: secondProd.exitCode, stderr: secondProd.exitCode === 0 ? "" : secondProd.stderr }).toEqual({ exitCode: 0, stderr: "" });
-        expect(actions()).toEqual([
-          `${site} publishedFiles`,
-          `${site} publish`,
-          `${site} publication`,
-          `${site} get`,
-          "org jive-sh on domain-host.zone get",
-          "org jive-sh on domain-host.zone get",
-          "org jive-sh on domain-host.recordSet get",
-        ]);
+        expect(commands()).toEqual([site("published-files"), site("publish"), site("publication"), site("get"), getZone, getZone, recordSet("get")]);
 
         // Production deploy creates missing subdomain CNAME when absent.
         fake.write({
@@ -302,16 +295,16 @@ describe("hooks", () => {
         });
         const createdDocs = await deploy("Production", mainContext);
         expect({ exitCode: createdDocs.exitCode, stderr: createdDocs.exitCode === 0 ? "" : createdDocs.stderr }).toEqual({ exitCode: 0, stderr: "" });
-        expect(actions()).toEqual([
-          `${site} publishedFiles`,
-          `${site} stageFiles`,
-          `${site} publish`,
-          `${site} publication`,
-          `${site} get`,
-          "org jive-sh on domain-host.zone get",
-          "org jive-sh on domain-host.zone get",
-          "org jive-sh on domain-host.recordSet get",
-          "org jive-sh on domain-host.recordSet create",
+        expect(commands()).toEqual([
+          site("published-files"),
+          site("stage-files"),
+          site("publish"),
+          site("publication"),
+          site("get"),
+          getZone,
+          getZone,
+          recordSet("get"),
+          recordSet("create"),
         ]);
         expect(fake.read().recordSets).toEqual([
           { id: "jive.sh/docs/cname", zone: "jive.sh", name: "docs", type: "CNAME", values: ["jive-sh-docs.pages.dev"], ttlSeconds: Option.none() },
@@ -327,15 +320,15 @@ describe("hooks", () => {
         });
         const createdApex = await deploy("Production", mainContext);
         expect({ exitCode: createdApex.exitCode, stderr: createdApex.exitCode === 0 ? "" : createdApex.stderr }).toEqual({ exitCode: 0, stderr: "" });
-        expect(actions()).toEqual([
-          `${site} publishedFiles`,
-          `${site} stageFiles`,
-          `${site} publish`,
-          `${site} publication`,
-          `${site} get`,
-          "org jive-sh on domain-host.zone get",
-          "org jive-sh on domain-host.recordSet get",
-          "org jive-sh on domain-host.recordSet create",
+        expect(commands()).toEqual([
+          site("published-files"),
+          site("stage-files"),
+          site("publish"),
+          site("publication"),
+          site("get"),
+          getZone,
+          recordSet("get"),
+          recordSet("create"),
         ]);
         expect(fake.read().recordSets).toEqual([
           { id: "jive.sh/@/cname", zone: "jive.sh", name: "@", type: "CNAME", values: ["jive-sh-docs.pages.dev"], ttlSeconds: Option.none() },
@@ -351,29 +344,29 @@ describe("hooks", () => {
         expect(refusedUpdate.exitCode).toBe(1);
         expect(refusedUpdate.stderr).toContain('requires the "administer" permission');
 
-        // Refusal on domain-host.recordSet get fails CI hard (exitCode 1).
+        // Refusal on domain-host.record-set get fails CI hard (exit code 1).
         fake.write({
           ...emptySite,
           domain: Option.some("docs.jive.sh"),
           zones: [{ id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com"] }],
           refusals: {
-            "domain-host.recordSet:get:jive.sh/docs/cname": 'Error: repository:1444982662 has no grant of "read" on the recordSet "jive.sh/docs/cname"',
+            "domain-host.record-set:get:jive.sh/docs/cname": 'Error: repository:1444982662 has no grant of "read" on the recordSet "jive.sh/docs/cname"',
           },
         });
         const refusedGet = await deploy("Production", mainContext);
         expect(refusedGet.exitCode).toBe(1);
-        expect(refusedGet.stderr).toContain('domain-host.recordSet get requires the "read" permission on "jive.sh/docs/cname"');
+        expect(refusedGet.stderr).toContain('domain-host.record-set get requires the "read" permission on "jive.sh/docs/cname"');
 
-        // Refusal on domain-host.recordSet create fails CI hard (exitCode 1).
+        // Refusal on domain-host.record-set create fails CI hard (exit code 1).
         fake.write({
           ...emptySite,
           domain: Option.some("docs.jive.sh"),
           zones: [{ id: "jive.sh", name: "jive.sh", nameServers: ["ns1.cloudflare.com"] }],
-          refusals: { "domain-host.recordSet:create": 'Error: repository:1444982662 has no grant of "write" on the recordSet "jive.sh/docs/cname"' },
+          refusals: { "domain-host.record-set:create": 'Error: repository:1444982662 has no grant of "write" on the recordSet "jive.sh/docs/cname"' },
         });
         const refusedDns = await deploy("Production", mainContext);
         expect(refusedDns.exitCode).toBe(1);
-        expect(refusedDns.stderr).toContain('domain-host.recordSet create requires the "write" permission on "jive.sh/docs/cname"');
+        expect(refusedDns.stderr).toContain('domain-host.record-set create requires the "write" permission on "jive.sh/docs/cname"');
 
         // Server-side CNAME conflict (existing A record set at the same hostname) fails CI hard (exitCode 1).
         fake.write({

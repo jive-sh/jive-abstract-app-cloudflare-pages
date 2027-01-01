@@ -11,7 +11,7 @@ A site whose `package.json` extends it gets a full plan-driven CI/CD pipeline wi
   `static-site-host.site` resource (`jive org <owner> on static-site-host.site`), waits until Cloudflare Pages serves
   it, and — when a custom `domain` is configured — idempotently attaches the custom domain on Cloudflare Pages and
   reconciles its DNS `CNAME` record set (`<zone>/<relativeName>/cname -> <project>.pages.dev`) via
-  `domain-host.recordSet` (failing CI hard if either cannot complete).
+  `domain-host.record-set` (failing CI hard if either cannot complete).
 - The repository holds no Cloudflare API token or secret; deploy jobs authenticate with GitHub OIDC (`id-token: write`)
   and the organization's `jive-connector-cloudflare` keeps the Cloudflare sign-in sealed.
 
@@ -70,14 +70,14 @@ Both `bun run jive:cicd:build` and `jive-app-cloudflare-pages dev` keep `package
 | `audit`            | Validates `package.json` (strict schema + cross-field rules), verifies exact `"$schema": "./package.schema.json"` and `package.schema.json` freshness, runs `jive-abstract-library`'s affected-graph audit (typecheck, affected tests, lint, format, `renovate.json`; pass `--all` or set `JIVE_AUDIT_FULL=1` for a full run), and runs the `cloudflare-pages-site` audit phase verifying `dist/index.html` and clean regular files (no symlinks or `.git`). |
 | `deploy:plan`      | In unified plan mode (`JIVE_DEPLOY_ENVIRONMENT` unset): on `PULL_REQUEST` with `previews: true`, plans `Preview` at `https://pr-<id>.<project>.pages.dev/` with `requiredSecrets: []`; on `main` `COMMIT`/`DIRECT_WORKFLOW_RUN`, plans `Production` at `https://<domain>/` (or `https://<project>.pages.dev/`) with `requiredSecrets: []`; otherwise prints `{"tasks":[],"ordering":"sequential"}`. Supports legacy `JIVE_DEPLOY_ENVIRONMENT` fallback for both `Preview` and `Production`. |
 | `upload-artifacts` | No-op; the shared pipeline's artifact already carries `dist/`.                                                                                                                                                                                                                   |
-| `deploy`           | Requires GitHub Actions OIDC (`ACTIONS_ID_TOKEN_REQUEST_URL` + `ACTIONS_ID_TOKEN_REQUEST_TOKEN`), verifies `dist/` and `siteFileLimits`, and calls `jive org <owner> on static-site-host.site`: for `Preview`, calls `stagePreviewFiles`, `publishPreview` (targeting `pr-<id>`, never `main`), and `previewPublication` (requiring only `preview` permission, never calling `publishedFiles`, `publish`, `update`, or `domain-host`); for `Production`, refuses `PULL_REQUEST` events, reads `publishedFiles`, stages only missing blobs with `stageFiles`, calls `publish` with `expectedHeadSha`, polls `publication` until served, and — when `domain` is set — idempotently attaches the custom domain on Cloudflare Pages (`static-site-host.site get`/`update`) and reconciles the DNS `CNAME` record set (`<zone>/<relativeName>/cname -> <project>.pages.dev`, using `@` for apex domains) by walking domain suffixes via `domain-host.zone get` + strictly hostname+type-scoped `domain-host.recordSet get`/`create`/`update`, failing non-zero if any step is refused or conflicts. |
+| `deploy`           | Requires GitHub Actions OIDC (`ACTIONS_ID_TOKEN_REQUEST_URL` + `ACTIONS_ID_TOKEN_REQUEST_TOKEN`), verifies `dist/` and `siteFileLimits`, and calls `jive org <owner> on static-site-host.site`: for `Preview`, calls `stage-preview-files`, `publish-preview` (targeting `pr-<id>`, never `main`), and `preview-publication` (requiring only `preview` permission, never calling `published-files`, `publish`, `update`, or `domain-host`); for `Production`, refuses `PULL_REQUEST` events, reads `published-files`, stages only missing blobs with `stage-files`, calls `publish` with `expectedHeadSha`, polls `publication` until served, and — when `domain` is set — idempotently attaches the custom domain on Cloudflare Pages (`static-site-host.site get`/`update`) and reconciles the DNS `CNAME` record set (`<zone>/<relativeName>/cname -> <project>.pages.dev`, using `@` for apex domains) by walking domain suffixes via `domain-host.zone get` + strictly hostname+type-scoped `domain-host.record-set get`/`create`/`update`, failing non-zero if any step is refused or conflicts. |
 
 ## Preview isolation guarantees
 
 Cloudflare Pages provides native per-PR preview deployments meeting both isolation requirements:
 
-- **Production isolation:** `Preview` deploys only call `stagePreviewFiles`, `publishPreview` (targeting `pr-<id>`,
-  never `main`), and `previewPublication` — requiring only the `preview` permission, never `publish`, `administer`, or
+- **Production isolation:** `Preview` deploys only call `stage-preview-files`, `publish-preview` (targeting `pr-<id>`,
+  never `main`), and `preview-publication` — requiring only the `preview` permission, never `publish`, `administer`, or
   `domain-host`. Production deploys refuse `PULL_REQUEST` events even if invoked directly with
   `JIVE_DEPLOY_ENVIRONMENT=Production`.
 - **Origin & path isolation:** Each pull request serves at the root (`/`) of its own `https://pr-<id>.<project>.pages.dev/`

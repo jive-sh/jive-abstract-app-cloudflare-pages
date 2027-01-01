@@ -4,10 +4,10 @@ import { effunct, type EffectGen } from "effective-modules";
 import { AppCloudflarePagesModules, appCloudflarePagesModules } from "../index";
 import { JiveCliImpl } from "../jive-cli/impl";
 import type { OrganizationAction } from "../jive-cli/interface";
-import { DomainHostImpl, RECORD_SET_RESOURCE, ZONE_RESOURCE } from "./impl";
+import { DomainHostImpl, ZONE_RESOURCE } from "./impl";
 import type { IDomainHost } from "./interface";
 
-/** DomainHostImpl against a recording of Jive's command line: `domain-host.zone` and `domain-host.recordSet` actions. */
+/** DomainHostImpl against a recording of Jive's command line for zone and record set actions. */
 
 const ORG = "jive-sh";
 
@@ -73,7 +73,7 @@ const onZone = (action: string, input: object): OrganizationAction => ({
 
 const onRecordSet = (action: string, input: object): OrganizationAction => ({
   organization: ORG,
-  resource: RECORD_SET_RESOURCE,
+  resource: "domain-host.record-set",
   action,
   input,
 });
@@ -101,7 +101,7 @@ describe("domain-host.zone", () => {
   });
 });
 
-describe("domain-host.recordSet", () => {
+describe("domain-host.record-set", () => {
   test("getRecordSet sends canonical id, handles found (automatic and explicit TTL) and missing, and names read permission on refusal", async () => {
     const subdomain = {
       id: "jive.sh/docs/cname",
@@ -159,7 +159,7 @@ describe("domain-host.recordSet", () => {
     expect(refused.result).toEqual(
       expect.objectContaining({
         _tag: "Failure",
-        failure: expect.stringContaining('domain-host.recordSet get requires the "read" permission on "jive.sh/docs/cname"'),
+        failure: expect.stringContaining('domain-host.record-set get requires the "read" permission on "jive.sh/docs/cname"'),
       }),
     );
   });
@@ -175,7 +175,7 @@ describe("domain-host.recordSet", () => {
     expect(refused.result).toEqual(
       expect.objectContaining({
         _tag: "Failure",
-        failure: expect.stringContaining('domain-host.recordSet create requires the "write" permission on "jive.sh/docs/cname"'),
+        failure: expect.stringContaining('domain-host.record-set create requires the "write" permission on "jive.sh/docs/cname"'),
       }),
     );
 
@@ -185,7 +185,7 @@ describe("domain-host.recordSet", () => {
     expect(conflict.result).toEqual(
       expect.objectContaining({
         _tag: "Failure",
-        failure: expect.stringContaining('domain-host.recordSet create requires the "write" permission on "jive.sh/@/cname"'),
+        failure: expect.stringContaining('domain-host.record-set create requires the "write" permission on "jive.sh/@/cname"'),
       }),
     );
   });
@@ -209,7 +209,7 @@ describe("domain-host.recordSet", () => {
     expect(refused.result).toEqual(
       expect.objectContaining({
         _tag: "Failure",
-        failure: expect.stringContaining('domain-host.recordSet update requires the "write" permission on "jive.sh/docs/cname"'),
+        failure: expect.stringContaining('domain-host.record-set update requires the "write" permission on "jive.sh/docs/cname"'),
       }),
     );
   });

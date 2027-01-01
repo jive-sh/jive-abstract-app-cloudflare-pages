@@ -125,7 +125,7 @@ describe("production operations", () => {
     const files = [{ path: "index.html", sha: gitBlobSha(index) }];
     const { result, asked } = await host([{ status: "found", headSha: "c".repeat(40), files }], (sites) => sites.publishedFiles(site));
     expect(result).toEqual(expect.objectContaining({ _tag: "Success", success: { maybeHead: Option.some("c".repeat(40)), files } }));
-    expect(asked).toEqual([on("publishedFiles", {})]);
+    expect(asked).toEqual([on("published-files", {})]);
 
     const first = await host([{ status: "found", headSha: JSON.parse("null"), files: [] }], (sites) => sites.publishedFiles(site));
     expect(first.result).toEqual(expect.objectContaining({ _tag: "Success", success: { maybeHead: Option.none(), files: [] } }));
@@ -140,7 +140,7 @@ describe("production operations", () => {
     const { result, asked } = await host([{ status: "staged", files: blobs }], (sites) => sites.stageFiles(site, files));
     expect(result._tag).toBe("Success");
     expect(asked).toEqual([
-      on("stageFiles", {
+      on("stage-files", {
         files: [
           { path: "index.html", contentBase64: Buffer.from(index).toString("base64") },
           { path: "logo.png", contentBase64: Buffer.from(png).toString("base64") },
@@ -172,13 +172,13 @@ describe("production operations", () => {
 });
 
 describe("isolated preview operations", () => {
-  test("stagePreviewFiles sends base64 bytes via stagePreviewFiles and verifies blobs", async () => {
+  test("stagePreviewFiles sends base64 bytes via stage-preview-files and verifies blobs", async () => {
     const files = [{ path: "index.html", bytes: index }];
     const blobs = [{ path: "index.html", sha: gitBlobSha(index) }];
     const { result, asked } = await host([{ status: "staged", files: blobs }], (sites) => sites.stagePreviewFiles(site, files));
     expect(result._tag).toBe("Success");
     expect(asked).toEqual([
-      on("stagePreviewFiles", {
+      on("stage-preview-files", {
         files: [{ path: "index.html", contentBase64: Buffer.from(index).toString("base64") }],
       }),
     ]);
@@ -191,7 +191,7 @@ describe("isolated preview operations", () => {
       sites.publishPreview(site, { branch: "pr-42", files, message: "Preview jive-sh/docs@abc (pr-42)" }),
     );
     expect(result).toEqual(expect.objectContaining({ _tag: "Success", success: { revision: "prev-123", url: "https://pr-42.jive-sh-docs.pages.dev/" } }));
-    expect(asked).toEqual([on("publishPreview", { branch: "pr-42", files, message: "Preview jive-sh/docs@abc (pr-42)" })]);
+    expect(asked).toEqual([on("publish-preview", { branch: "pr-42", files, message: "Preview jive-sh/docs@abc (pr-42)" })]);
     const missing = await host([{ status: "missing" }], (sites) => sites.publishPreview(site, { branch: "pr-42", files, message: "Preview" }));
     expect(missing.result).toEqual(MISSING);
   });
@@ -200,7 +200,7 @@ describe("isolated preview operations", () => {
     for (const answer of [{ status: "building" }, { status: "served" }, { status: "failed", reason: "Preview failed." }]) {
       const { result, asked } = await host([answer], (sites) => sites.previewPublication(site, "prev-123"));
       expect(result).toEqual(expect.objectContaining({ _tag: "Success", success: answer }));
-      expect(asked).toEqual([on("previewPublication", { revision: "prev-123" })]);
+      expect(asked).toEqual([on("preview-publication", { revision: "prev-123" })]);
     }
     expect((await host([{ status: "missing" }], (sites) => sites.previewPublication(site, "prev-123"))).result).toEqual(MISSING);
   });
