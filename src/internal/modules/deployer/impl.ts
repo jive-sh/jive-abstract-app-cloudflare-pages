@@ -156,10 +156,8 @@ export class DeployerImpl
     yield* Effect.log(`Reading what ${site.site} serves, through ${site.organization}'s static site host`);
     const served = yield* StaticSiteHost.publishedFiles(site);
     const knownByKey = new Map(served.files.map((file) => [stagingKey(file), file.sha]));
-    const toStage = Arr.dedupeWith(
-      built.filter((file) => !knownByKey.has(stagingKey(file))),
-      (left, right) => stagingKey(left) === stagingKey(right),
-    );
+    const uncached = built.filter((file) => !knownByKey.has(stagingKey(file)));
+    const toStage = Arr.dedupeWith(uncached, (left, right) => stagingKey(left) === stagingKey(right));
     const stagedShas = yield* this.stageAll({ site, toStage, totalFiles: built.length, label: site.site, mode: "production" });
     const files = yield* this.resolvePublishFiles({ site, built, shasByKey: new Map([...knownByKey, ...stagedShas]) });
 
@@ -284,10 +282,12 @@ export class DeployerImpl
     for (const [index, batch] of batches.entries()) {
       const files: Array<SiteFileContent> = [];
       for (const { path } of batch) files.push({ path, bytes: yield* Site.contents(path) });
-      const staged =
-        input.mode === "preview"
-          ? yield* StaticSiteHost.stagePreviewFiles(input.site, files)
-          : yield* StaticSiteHost.stageFiles(input.site, files);
+      let staged: ReadonlyArray<SiteBlob>;
+      if (input.mode === "preview") {
+        staged = yield* StaticSiteHost.stagePreviewFiles(input.site, files);
+      } else {
+        staged = yield* StaticSiteHost.stageFiles(input.site, files);
+      }
       const stagedByPath = new Map(staged.map(({ path, sha }) => [path, sha]));
       for (const file of batch) {
         const maybeHostSha = Option.fromUndefinedOr(stagedByPath.get(file.path));
